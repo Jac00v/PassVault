@@ -1,6 +1,6 @@
 [package]
 name = "passvault"
-version = "0.2.3"
+version = "0.2.4"
 description = "A local-first encrypted password manager"
 authors = ["Passvault"]
 edition = "2021"
