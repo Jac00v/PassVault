@@ -9,8 +9,10 @@ Passvault is a Windows-first Tauri 2 desktop password manager. The Svelte fronte
 ## Source Map
 
 - `src/App.svelte`: application state, user flows, Tauri IPC calls, and nearly all markup. This uses Svelte 5 with legacy reactive declarations (`$:`), not runes.
-- `src/styles.css`: global styles, light/dark palettes, responsive layout, and the visual system.
-- `src/main.ts`: Svelte mount and global stylesheet import.
+- `src/styles.css`: global styles, light/dark/OLED palettes, responsive layout, and the visual system.
+- `src/themes.ts`: built-in theme presets, custom-theme storage and validation, system appearance resolution, and CSS token application.
+- `src/logos.ts`: website-domain normalization, monogram colors, logo settings storage, and custom-image resizing.
+- `src/main.ts`: applies the stored theme, mounts Svelte, and imports the global stylesheet.
 - `src-tauri/src/lib.rs`: Rust app state, every Tauri command, vault format/crypto, persistence, CSV import, TOTP, password generation, backups, and Rust unit tests.
 - `src-tauri/src/qr_scan.rs`: TOTP screen-scan subsystem: per-monitor capture, overlay window lifecycle, `rqrr` decoding, `otpauth` parsing and label sanitization, scan timeouts, and unit tests.
 - `src-tauri/src/main.rs`: binary entry point.

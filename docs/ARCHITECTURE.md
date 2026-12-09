@@ -17,7 +17,9 @@ qr.html -> src/qr-overlay.ts -> src/QrOverlay.svelte -> Tauri IPC -> src-tauri/s
 - `index.html`: page shell and `#app` mount point.
 - `src/main.ts`: mounts `App.svelte` and imports global CSS.
 - `src/App.svelte`: all current screens, local state, derived entry list, event handlers, clipboard flow, timers, and Tauri command calls. Svelte 5 is used in legacy mode with `$:` reactive declarations.
-- `src/styles.css`: visual tokens, glass-style surfaces, responsive breakpoints, focus styling, reduced motion, and dark theme overrides.
+- `src/styles.css`: one token-driven visual system. Theme blocks only define tokens; component rules use them. Includes responsive breakpoints, focus styling, reduced motion, and the theme editor and dialog styles.
+- `src/themes.ts`: theme types, built-in presets, custom-theme storage and validation, system-theme resolution, and application of theme tokens to the document root.
+- `src/logos.ts`: website-domain normalization, monogram colors, logo settings storage, and custom-image resizing.
 - `src-tauri/src/lib.rs`: backend state, serializable data types, registered commands, encrypted persistence, CSV logic, TOTP/password helpers, backup handling, and unit tests.
 - `src-tauri/src/qr_scan.rs`: TOTP screen-scan subsystem: per-monitor capture, overlay window lifecycle, region decoding with `rqrr`, `otpauth` payload parsing and label sanitization, scan timeouts, and unit tests.
 - `src-tauri/src/main.rs`: calls the library's `run()` entry point.
@@ -32,7 +34,7 @@ qr.html -> src/qr-overlay.ts -> src/QrOverlay.svelte -> Tauri IPC -> src-tauri/s
 
 `App.svelte` owns the application state. The vault gate mode is `loading`, `create`, `unlock`, or `ready`. On mount, `vault_status` selects create or unlock. Creating/unlocking calls the corresponding Rust command, then `get_entries` loads decrypted entries into frontend memory. Locking attempts clipboard cleanup, calls `lock_vault`, clears frontend entry/editor/import/TOTP state even if key removal reports an error, and returns to unlock mode.
 
-Entries are rendered in a three-pane workspace: navigation, filtered list, and details. `filteredEntries` filters by view and a case-insensitive search across title, username, email, URL, and source vault, then sorts favorites first and title alphabetically. It deliberately does not search passwords or notes. Appearance is stored in `localStorage` under `passvault-theme`. The optional keep-unlocked setting is represented by a Windows DPAPI-protected derived key in app-local data, not by a stored master password. When enabled, startup attempts auto-unlock and the inactivity auto-lock is skipped; manual lock removes the protected key and turns the option off.
+Entries are rendered in a three-pane workspace: navigation, filtered list, and details. `filteredEntries` filters by view and a case-insensitive search across title, username, email, URL, and source vault, then sorts favorites first and title alphabetically. It deliberately does not search passwords or notes. Appearance is stored in `localStorage` under `passvault-theme` as a JSON preference (`system`, a built-in preset, or a custom theme ID); custom palettes are stored under `passvault-custom-themes-v1` and contain only color values and names. An older plain-string theme value is migrated on read. System mode follows `prefers-color-scheme`, with the Tauri window theme as a fallback, and `src/main.ts` applies the stored theme before mounting the app. Logo lookup preferences are stored separately in `localStorage` under `passvault-logo-settings` (`enabled` and `provider`); they are off by default. The optional keep-unlocked setting is represented by a Windows DPAPI-protected derived key in app-local data, not by a stored master password. When enabled, startup attempts auto-unlock and the inactivity auto-lock is skipped; manual lock removes the protected key and turns the option off.
 
 Creating/editing and favoriting use `save_entry`; deleting uses `delete_entry`. These operations update the encrypted file on the Rust side, then the UI updates its in-memory list. Keep selection and TOTP refresh behavior coherent when changing these flows.
 
@@ -63,6 +65,7 @@ The definitive command registration is the `tauri::generate_handler!` list in `s
 | `generate_password` | Generate a password | No |
 | `export_backup` | Copy encrypted vault file to chosen path | Yes |
 | `restore_backup` | Decrypt selected backup, replace vault, unlock | No |
+| `fetch_site_logo` | Fetch a website logo from a fixed provider and return it as a data URL | No |
 | `scan_qr_from_screen` | Hide the vault window, capture every monitor, run an overlay scan session, return the decoded setup code or `null` | No |
 | `qr_overlay_frame` | Overlay only: return that monitor's frozen frame as raw bytes | No |
 | `qr_overlay_ready` | Overlay only: record that the overlay is laid out, then show it and focus it when it is the active overlay | No |
@@ -122,16 +125,22 @@ The vault lives at `app.path().app_local_data_dir()?.join("vault.passvault")`. T
 
 Current vault format version is `1`. A few newer entry metadata fields have serde defaults to read older entries, but there is no general migration framework. Treat changes to the serialized model and crypto parameters as compatibility-sensitive.
 
-`VaultEntry` is serialized with camelCase field names and contains `id`, `title`, `username`, `email`, `password`, `url`, `notes`, `totpSecret`, `cardNumber`, `cardHolder`, `cardExpiry`, `cardCvv`, `cardPin`, `favorite`, `kind`, `sourceVault`, `sourceCreatedAt`, and `sourceModifiedAt`. Current UI kinds include `login`, `note`, `alias`, `creditCard`, `identity`, and `custom`. The backend's `kind` is a string rather than a strict enum. Card fields have serde defaults for older entries. Imported card note payloads are mapped into the card fields when their keys are recognized; identity and custom-item note payloads are retained as formatted JSON text in `notes`.
+`VaultEntry` is serialized with camelCase field names and contains `id`, `title`, `username`, `email`, `password`, `url`, `notes`, `totpSecret`, `cardNumber`, `cardHolder`, `cardExpiry`, `cardCvv`, `cardPin`, `favorite`, `kind`, `logo`, `logoMode`, `sourceVault`, `sourceCreatedAt`, and `sourceModifiedAt`. `logo` is an optional base64 data URL for a custom or fetched image and `logoMode` records whether it is `custom` or `auto`; both have serde defaults for older entries and are validated in `save_entry` and `import_entries`. Current UI kinds include `login`, `note`, `alias`, `creditCard`, `identity`, and `custom`. The backend's `kind` is a string rather than a strict enum. Card fields have serde defaults for older entries. Imported card note payloads are mapped into the card fields when their keys are recognized; identity and custom-item note payloads are retained as formatted JSON text in `notes`.
 
 ## Import And Utility Semantics
 
 - CSV headers are normalized by removing non-ASCII-alphanumeric characters and lowercasing. Rust maps known aliases for name/title, username, email, password, URL, notes, TOTP, card number, cardholder, expiration, security code, PIN, favorite, item type, source vault, and timestamps. Unknown columns produce a warning rather than being imported.
 - Empty rows are skipped. Rows without a title but with other content become `Untitled` and produce a warning. Unrecognized item types default to `login`; imported entries receive new UUIDs.
 - Duplicate detection is heuristic, using normalized title with username/email, title with URL, and URL with username/email signatures. Ambiguous matches are flagged as possible duplicates but do not get an automatic update target.
-- Import mode `all` adds every preview entry. `skip` omits flagged possible duplicates. `update` merges only nonempty incoming fields into a uniquely matched existing entry; the existing favorite is preserved (`existing.favorite OR incoming.favorite`). An unmatched/ambiguous duplicate is skipped in update mode. The commit command trusts duplicate metadata returned to it by the frontend; it does not rerun preview matching, but it does validate entry IDs (generating replacements for empty or colliding values), titles, and empty kinds.
+- Import mode `all` adds every preview entry. `skip` omits flagged possible duplicates. `update` merges only nonempty incoming fields into a uniquely matched existing entry; the existing favorite is preserved (`existing.favorite OR incoming.favorite`), and a custom logo is never overwritten by an incoming logo. An unmatched/ambiguous duplicate is skipped in update mode. The commit command trusts duplicate metadata returned to it by the frontend; it does not rerun preview matching, but it does validate entry IDs (generating replacements for empty or colliding values), titles, empty kinds, and logo data.
 - TOTP accepts raw secrets or `otpauth://totp/` URLs. Defaults are SHA-1, six digits, and a 30-second step; URL parameters can select SHA-1/SHA-256/SHA-512, 1-9 digits, and a period from 1 through 65,535 seconds. Secret normalization removes whitespace, hyphens, underscores, and trailing padding; if Base32 decoding fails, the normalized value is treated as raw bytes.
 - Password generation accepts lengths 12-128. It includes lowercase, uppercase, and digits, optionally includes symbols from `!@#$%^&*`, and avoids adjacent repeated characters. The UI currently requests length 20 with symbols enabled.
+
+## Website Logos
+
+- The item logo renderer uses the entry's data-URL logo when present, then a category glyph, then a deterministic colored monogram. TOTP is shown as a small badge on the logo rather than replacing it.
+- Custom uploads are resized in the frontend to a 128px WebP data URL, validated in Rust, and stored in the encrypted vault.
+- `fetch_site_logo` validates the domain (rejecting localhost, IP literals, ports, and paths), then tries Icon Horse and falls back to Google favicons. It enforces a 5-second timeout and a 256 KB response cap, accepts only raster images, and returns a data URL. Logo lookup is off by default; when enabled, saving an item with a website and no custom logo triggers a background lookup, and Settings can also fetch missing logos sequentially. The UI never loads remote images.
 
 ## Development Commands
 

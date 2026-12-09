@@ -6,6 +6,33 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { openUrl } from '@tauri-apps/plugin-opener';
+  import {
+    BASE_THEME_COLORS,
+    CUSTOM_THEME_COLOR_FIELDS,
+    THEME_PRESETS,
+    applyTheme,
+    createCustomThemeId,
+    detectSystemThemeBase,
+    previewForColors,
+    readCustomThemes,
+    readThemePreference,
+    resolveTheme,
+    saveCustomThemes,
+    saveThemePreference,
+    type CustomTheme,
+    type CustomThemeBase,
+    type ResolvedTheme,
+    type ThemePreference,
+    type ThemeSwatch,
+  } from './themes';
+  import {
+    monogramHue,
+    normalizeLogoDomain,
+    readLogoSettings,
+    resizeLogoFile,
+    saveLogoSettings,
+    type LogoProvider,
+  } from './logos';
 
   type Entry = {
     id: string;
@@ -23,6 +50,8 @@
     cardPin: string;
     favorite: boolean;
     kind: string;
+    logo: string;
+    logoMode: string;
     sourceVault: string;
     sourceCreatedAt: string;
     sourceModifiedAt: string;
@@ -33,9 +62,17 @@
   type TotpCode = { code: string; remaining: number; step: number };
   type View = 'all' | 'favorites' | 'authenticator' | 'settings';
   type Filter = Exclude<View, 'settings'>;
-  type Theme = 'light' | 'dark' | 'oled';
   type SortOrder = 'alphabetical' | 'latest-used';
   type PaletteCommand = { id: string; label: string; hint: string; icon: string; run: () => void | Promise<void> };
+  type DialogKind = 'error' | 'success' | 'info' | 'confirm';
+  type AppDialog = {
+    kind: DialogKind;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    cancelLabel?: string;
+    onConfirm?: () => void | Promise<void>;
+  };
 
   const motion = { fast: 150, base: 240, slow: 320 };
   const easeOut = cubicOut;
@@ -69,14 +106,6 @@
     }
   }
 
-  function readTheme(): Theme {
-    try {
-      const stored = localStorage.getItem('passvault-theme');
-      return stored === 'dark' || stored === 'oled' ? stored : 'light';
-    }
-    catch { return 'light'; }
-  }
-
   function readFilter(): Filter {
     try {
       const stored = localStorage.getItem(filterStorageKey);
@@ -92,7 +121,15 @@
   }
 
   let mode: 'loading' | 'create' | 'unlock' | 'ready' = 'loading';
-  let theme: Theme = readTheme();
+  let themePreference: ThemePreference = readThemePreference();
+  let customThemes: CustomTheme[] = readCustomThemes();
+  let systemThemeBase: CustomThemeBase = detectSystemThemeBase();
+  const initialLogoSettings = readLogoSettings();
+  let fetchLogosEnabled = initialLogoSettings.enabled;
+  let logoProvider: LogoProvider = initialLogoSettings.provider;
+  let logoFetching = false;
+  let logoBatchBusy = false;
+  let logoBatchProgress = '';
   let reducedMotion = false;
   let listLoading = false;
   let keepUnlocked = false;
@@ -128,6 +165,7 @@
   let restoreOpen = false;
   let restorePassword = '';
   let restoreBusy = false;
+  let restoreError = '';
   let locking = false;
   let toast = '';
   let toastCentered = false;
@@ -156,10 +194,18 @@
   let commandInput: HTMLInputElement | undefined;
   let commandList: HTMLElement | undefined;
   let commandResults: PaletteCommand[] = [];
+  let appDialog: AppDialog | null = null;
+  let themeEditorOpen = false;
+  let themeDraft: CustomTheme = emptyThemeDraft();
+  let themeEditorError = '';
+  let themeDraftExists = false;
+  let resolvedTheme: ResolvedTheme = resolveTheme(themePreference, systemThemeBase, customThemes);
 
-  $: if (typeof document !== 'undefined') document.documentElement.dataset.theme = theme;
+  $: resolvedTheme = resolveTheme(themePreference, systemThemeBase, customThemes);
+  $: if (typeof document !== 'undefined') applyTheme(resolvedTheme);
+  $: themeDraftExists = !!themeDraft.id && customThemes.some((theme) => theme.id === themeDraft.id);
   $: selected = entries.find((entry) => entry.id === selectedId);
-  $: autoLockPaused = createMenuOpen || editorOpen || importPreview !== null || restoreOpen || commandOpen || nativeDialogOpen || importBusy;
+  $: autoLockPaused = createMenuOpen || editorOpen || importPreview !== null || restoreOpen || commandOpen || nativeDialogOpen || importBusy || logoBatchBusy || appDialog !== null || themeEditorOpen;
   $: autoLockSeconds = Math.ceil(autoLockRemaining / 1000);
   $: lockWarning = !keepUnlocked && !autoLockPaused && mode === 'ready' && autoLockRemaining > 0 && autoLockRemaining <= autoLockWarningMs;
   $: if (commandOpen) commandResults = buildPaletteCommands(commandQuery);
@@ -181,7 +227,7 @@
   }
 
   function blankEntry(): Entry {
-    return { id: '', title: '', username: '', email: '', password: '', url: '', notes: '', totpSecret: '', cardNumber: '', cardHolder: '', cardExpiry: '', cardCvv: '', cardPin: '', favorite: false, kind: 'login', sourceVault: '', sourceCreatedAt: '', sourceModifiedAt: '' };
+    return { id: '', title: '', username: '', email: '', password: '', url: '', notes: '', totpSecret: '', cardNumber: '', cardHolder: '', cardExpiry: '', cardCvv: '', cardPin: '', favorite: false, kind: 'login', logo: '', logoMode: '', sourceVault: '', sourceCreatedAt: '', sourceModifiedAt: '' };
   }
 
   onMount(() => {
@@ -194,6 +240,17 @@
     const updateMotion = () => { reducedMotion = motionQuery.matches; };
     updateMotion();
     motionQuery.addEventListener('change', updateMotion);
+    const schemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const updateSystemTheme = () => { systemThemeBase = schemeQuery.matches ? 'dark' : 'light'; };
+    updateSystemTheme();
+    schemeQuery.addEventListener('change', updateSystemTheme);
+    let unlistenTheme: (() => void) | undefined;
+    void getCurrentWindow().theme().then((value) => {
+      if (value === 'dark' || value === 'light') systemThemeBase = value;
+    }).catch(() => { /* The desktop may not expose an app theme. */ });
+    void getCurrentWindow().onThemeChanged((event) => {
+      if (event.payload === 'dark' || event.payload === 'light') systemThemeBase = event.payload;
+    }).then((unlisten) => unlistenTheme = unlisten).catch(() => { /* Theme events are optional. */ });
     const tick = window.setInterval(() => {
       const now = Date.now();
       if (clipboardDeadline) {
@@ -230,13 +287,13 @@
         if (commandOpen) {
           event.preventDefault();
           closeCommandPalette();
-        } else if (mode === 'ready' && !createMenuOpen && !editorOpen && !importPreview && !restoreOpen) {
+        } else if (mode === 'ready' && !createMenuOpen && !editorOpen && !importPreview && !restoreOpen && !appDialog && !themeEditorOpen) {
           event.preventDefault();
           openCommandPalette();
         }
         return;
       }
-      if (event.key === '/' && mode === 'ready' && !typing && !createMenuOpen && !editorOpen && !importPreview && !restoreOpen && !commandOpen) {
+      if (event.key === '/' && mode === 'ready' && !typing && !createMenuOpen && !editorOpen && !importPreview && !restoreOpen && !commandOpen && !appDialog && !themeEditorOpen) {
         event.preventDefault();
         searchInput?.focus();
       }
@@ -252,6 +309,8 @@
       window.removeEventListener('keydown', shortcut);
       window.removeEventListener('focus', releaseNativeDialog);
       motionQuery.removeEventListener('change', updateMotion);
+      schemeQuery.removeEventListener('change', updateSystemTheme);
+      unlistenTheme?.();
       unlistenClose?.();
       if (clipboardTimer) clearTimeout(clipboardTimer);
       if (toastTimer) clearTimeout(toastTimer);
@@ -344,9 +403,240 @@
     void restoreDetailScroll('welcome');
   }
 
-  function setTheme(nextTheme: Theme) {
-    theme = nextTheme;
-    try { localStorage.setItem('passvault-theme', nextTheme); } catch { /* Theme preference is optional. */ }
+  function setSystemTheme() {
+    themePreference = { mode: 'system' };
+    saveThemePreference(themePreference);
+  }
+
+  function setPresetTheme(id: string) {
+    themePreference = { mode: 'preset', id };
+    saveThemePreference(themePreference);
+  }
+
+  function setCustomTheme(id: string) {
+    themePreference = { mode: 'custom', id };
+    saveThemePreference(themePreference);
+  }
+
+  function isPresetChosen(id: string): boolean {
+    return themePreference.mode === 'preset' && themePreference.id === id;
+  }
+
+  function isCustomChosen(id: string): boolean {
+    return themePreference.mode === 'custom' && themePreference.id === id;
+  }
+
+  function themePreviewStyle(preview: ThemeSwatch): string {
+    return `background: linear-gradient(135deg, ${preview.background}, ${preview.surface});`;
+  }
+
+  function systemThemePreview(): ThemeSwatch {
+    return previewForColors(BASE_THEME_COLORS[systemThemeBase]);
+  }
+
+  function emptyThemeDraft(): CustomTheme {
+    return { id: '', name: '', base: 'light', colors: { ...BASE_THEME_COLORS.light } };
+  }
+
+  function openNewTheme() {
+    const base: CustomThemeBase = resolvedTheme.base === 'dark' || resolvedTheme.base === 'oled' ? 'dark' : 'light';
+    themeEditorError = '';
+    themeDraft = {
+      id: createCustomThemeId(),
+      name: '',
+      base,
+      colors: { ...BASE_THEME_COLORS[base] },
+    };
+    themeEditorOpen = true;
+  }
+
+  function openEditTheme(theme: CustomTheme) {
+    themeEditorError = '';
+    themeDraft = { ...theme, colors: { ...theme.colors } };
+    themeEditorOpen = true;
+  }
+
+  function closeThemeEditor() {
+    themeEditorOpen = false;
+    themeDraft = emptyThemeDraft();
+    themeEditorError = '';
+  }
+
+  function resetThemeDraftColors() {
+    themeDraft = { ...themeDraft, colors: { ...BASE_THEME_COLORS[themeDraft.base] } };
+  }
+
+  function saveThemeDraft() {
+    const name = themeDraft.name.trim();
+    if (!name) {
+      themeEditorError = 'Give this theme a name before saving.';
+      return;
+    }
+    const invalid = CUSTOM_THEME_COLOR_FIELDS.find((field) => !/^#[0-9a-f]{6}$/i.test(themeDraft.colors[field.key]));
+    if (invalid) {
+      themeEditorError = `Choose a valid color for ${invalid.label.toLowerCase()}.`;
+      return;
+    }
+    const saved: CustomTheme = { ...themeDraft, name: name.slice(0, 40) };
+    const exists = customThemes.some((theme) => theme.id === saved.id);
+    customThemes = exists
+      ? customThemes.map((theme) => theme.id === saved.id ? saved : theme)
+      : [...customThemes, saved];
+    saveCustomThemes(customThemes);
+    themePreference = { mode: 'custom', id: saved.id };
+    saveThemePreference(themePreference);
+    closeThemeEditor();
+    showToast('Theme saved', false, true);
+  }
+
+  function duplicateThemeDraft() {
+    themeDraft = {
+      ...themeDraft,
+      id: createCustomThemeId(),
+      name: `${themeDraft.name.trim() || 'Custom theme'} copy`,
+      colors: { ...themeDraft.colors },
+    };
+    themeEditorError = '';
+  }
+
+  function deleteThemeDraft() {
+    const id = themeDraft.id;
+    if (!id) return;
+    customThemes = customThemes.filter((theme) => theme.id !== id);
+    saveCustomThemes(customThemes);
+    if (themePreference.mode === 'custom' && themePreference.id === id) {
+      themePreference = { mode: 'preset', id: themeDraft.base === 'dark' ? 'dark' : 'light' };
+      saveThemePreference(themePreference);
+    }
+    closeThemeEditor();
+    showToast('Theme deleted');
+  }
+
+  function setFetchLogosEnabled(enabled: boolean) {
+    fetchLogosEnabled = enabled;
+    saveLogoSettings({ enabled: fetchLogosEnabled, provider: logoProvider });
+  }
+
+  function setLogoProvider(provider: LogoProvider) {
+    logoProvider = provider;
+    saveLogoSettings({ enabled: fetchLogosEnabled, provider: logoProvider });
+  }
+
+  async function handleLogoUpload(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    nativeDialogOpen = false;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    error = '';
+    try {
+      editing.logo = await resizeLogoFile(file);
+      editing.logoMode = 'custom';
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
+
+  function removeLogo() {
+    editing.logo = '';
+    editing.logoMode = '';
+  }
+
+  async function fetchLogoForEditing() {
+    const domain = normalizeLogoDomain(editing.url);
+    if (!domain) {
+      error = 'Enter a valid website address before fetching a logo.';
+      return;
+    }
+    if (logoFetching) return;
+    error = '';
+    logoFetching = true;
+    try {
+      const logo = await invoke<string | null>('fetch_site_logo', { domain, provider: logoProvider });
+      if (logo) {
+        editing.logo = logo;
+        editing.logoMode = 'auto';
+      } else {
+        error = 'No logo was found for this website. You can upload one instead.';
+      }
+    } catch (cause) {
+      error = errorMessage(cause);
+    } finally {
+      logoFetching = false;
+    }
+  }
+
+  async function fetchAndAttachLogo(entry: Entry) {
+    const domain = normalizeLogoDomain(entry.url);
+    if (!domain) return;
+    try {
+      const logo = await invoke<string | null>('fetch_site_logo', { domain, provider: logoProvider });
+      if (!logo) return;
+      const current = entries.find((saved) => saved.id === entry.id);
+      if (!current || current.logo) return;
+      const updated = await invoke<Entry>('save_entry', { entry: { ...current, logo, logoMode: 'auto' } });
+      entries = entries.map((saved) => saved.id === updated.id ? updated : saved);
+    } catch {
+      /* Website logos are optional. */
+    }
+  }
+
+  async function fetchMissingLogos() {
+    if (logoBatchBusy) return;
+    logoBatchBusy = true;
+    logoBatchProgress = '';
+    let updatedCount = 0;
+    try {
+      const pending = entries.filter((entry) => !entry.logo && normalizeLogoDomain(entry.url));
+      for (let index = 0; index < pending.length; index += 1) {
+        const entry = pending[index];
+        logoBatchProgress = `Fetching ${index + 1} of ${pending.length}…`;
+        const domain = normalizeLogoDomain(entry.url);
+        if (!domain) continue;
+        try {
+          const logo = await invoke<string | null>('fetch_site_logo', { domain, provider: logoProvider });
+          if (!logo) continue;
+          const current = entries.find((saved) => saved.id === entry.id);
+          if (!current || current.logo) continue;
+          const updated = await invoke<Entry>('save_entry', { entry: { ...current, logo, logoMode: 'auto' } });
+          entries = entries.map((saved) => saved.id === updated.id ? updated : saved);
+          updatedCount += 1;
+        } catch {
+          /* Skip entries that cannot be fetched. */
+        }
+      }
+      showToast(updatedCount ? `Added ${updatedCount} website ${updatedCount === 1 ? 'logo' : 'logos'}` : 'No website logos were found');
+    } finally {
+      logoBatchBusy = false;
+      logoBatchProgress = '';
+    }
+  }
+
+  function showDialog(dialog: AppDialog) {
+    appDialog = dialog;
+  }
+
+  function showError(message: string, title = 'Something went wrong') {
+    showDialog({ kind: 'error', title, message, confirmLabel: 'Got it' });
+  }
+
+  function showConfirmDialog(title: string, message: string, confirmLabel: string, onConfirm: () => void | Promise<void>) {
+    showDialog({ kind: 'confirm', title, message, confirmLabel, cancelLabel: 'Cancel', onConfirm });
+  }
+
+  async function confirmAppDialog() {
+    const dialog = appDialog;
+    if (!dialog) return;
+    appDialog = null;
+    try {
+      await dialog.onConfirm?.();
+    } catch (cause) {
+      showError(errorMessage(cause));
+    }
+  }
+
+  function closeAppDialog() {
+    appDialog = null;
   }
 
   async function setKeepUnlocked(enabled: boolean) {
@@ -360,7 +650,7 @@
       }
     } catch (cause) {
       keepUnlocked = !enabled;
-      error = errorMessage(cause);
+      showError(errorMessage(cause), 'Could not change unlock behavior');
     }
   }
 
@@ -402,7 +692,7 @@
       try {
         await invoke('lock_vault');
       } catch (cause) {
-        error = errorMessage(cause);
+        showError(errorMessage(cause), 'Could not lock the vault');
       }
     } finally {
       keepUnlocked = false;
@@ -417,6 +707,7 @@
       importBusy = false;
       restoreOpen = false;
       restorePassword = '';
+      restoreError = '';
       totpCode = '';
       totpError = '';
       masterPassword = '';
@@ -508,33 +799,37 @@
       hideRevealedPassword();
       if (saved.totpSecret) await refreshTotp(saved.totpSecret);
       showToast('Item saved', false, true);
+      if (fetchLogosEnabled && !saved.logo && saved.url) void fetchAndAttachLogo(saved);
     } catch (cause) {
       error = errorMessage(cause);
     }
   }
 
-  async function removeEntry(entry: Entry) {
-    nativeDialogOpen = true;
-    const confirmed = window.confirm(`Delete ${entry.title}? This cannot be undone.`);
-    nativeDialogOpen = false;
-    if (!confirmed) return;
-    try {
-      await invoke('delete_entry', { entryId: entry.id });
-      entries = entries.filter((saved) => saved.id !== entry.id);
-      const remainingUsage = { ...entryUsage };
-      delete remainingUsage[entry.id];
-      entryUsage = remainingUsage;
-      try { localStorage.setItem(usageStorageKey, JSON.stringify(entryUsage)); } catch { /* Usage sorting is optional. */ }
-      const next = entries[0];
-      selectedId = next?.id ?? '';
-      hideRevealedPassword();
-      totpCode = '';
-      totpError = '';
-      if (next?.totpSecret) await refreshTotp(next.totpSecret, next.id);
-      showToast('Item deleted');
-    } catch (cause) {
-      error = errorMessage(cause);
-    }
+  function removeEntry(entry: Entry) {
+    showConfirmDialog(
+      'Delete item?',
+      `“${entry.title}” will be permanently removed from this vault. This cannot be undone.`,
+      'Delete item',
+      async () => {
+        try {
+          await invoke('delete_entry', { entryId: entry.id });
+          entries = entries.filter((saved) => saved.id !== entry.id);
+          const remainingUsage = { ...entryUsage };
+          delete remainingUsage[entry.id];
+          entryUsage = remainingUsage;
+          try { localStorage.setItem(usageStorageKey, JSON.stringify(entryUsage)); } catch { /* Usage sorting is optional. */ }
+          const next = entries[0];
+          selectedId = next?.id ?? '';
+          hideRevealedPassword();
+          totpCode = '';
+          totpError = '';
+          if (next?.totpSecret) await refreshTotp(next.totpSecret, next.id);
+          showToast('Item deleted');
+        } catch (cause) {
+          showError(errorMessage(cause), 'Could not delete this item');
+        }
+      },
+    );
   }
 
   async function generateIntoEntry() {
@@ -568,7 +863,7 @@
       const changed = await invoke<Entry>('save_entry', { entry: { ...entry, favorite: !entry.favorite } });
       entries = entries.map((saved) => saved.id === changed.id ? changed : saved);
     } catch (cause) {
-      error = errorMessage(cause);
+      showError(errorMessage(cause), 'Could not update this favorite');
     }
   }
 
@@ -590,7 +885,7 @@
       if (clipboardTimer) clearTimeout(clipboardTimer);
       clipboardTimer = setTimeout(() => void clearSecretClipboard(value), 30_000);
     } catch {
-      showToast('Clipboard access was blocked');
+      showError('The clipboard could not be accessed. Check your system or browser clipboard permissions.', 'Clipboard access was blocked');
     }
   }
 
@@ -682,7 +977,7 @@
       const contents = await file.text();
       importPreview = await invoke<Preview>('preview_csv', { contents, existingEntries: entries });
     } catch (cause) {
-      error = errorMessage(cause);
+      showError(errorMessage(cause), 'Could not read that CSV');
     }
   }
 
@@ -700,7 +995,7 @@
       importPreview = null;
       showToast(`Added ${result.added}, updated ${result.updated}, skipped ${result.skipped}`);
     } catch (cause) {
-      error = errorMessage(cause);
+      showError(errorMessage(cause), 'Could not import these items');
     } finally {
       importBusy = false;
     }
@@ -712,7 +1007,7 @@
       const path = await invoke<string | null>('export_backup');
       if (path) showToast('Encrypted backup saved', false, true);
     } catch (cause) {
-      error = errorMessage(cause);
+      showError(errorMessage(cause), 'Could not export the backup');
     } finally {
       nativeDialogOpen = false;
     }
@@ -721,14 +1016,19 @@
   function openRestore() {
     restorePassword = '';
     restoreBusy = false;
+    restoreError = '';
     restoreOpen = true;
-    error = '';
+  }
+
+  function closeRestore() {
+    restoreOpen = false;
+    restoreError = '';
   }
 
   async function confirmRestore(event: SubmitEvent) {
     event.preventDefault();
     if (!restorePassword || restoreBusy) return;
-    error = '';
+    restoreError = '';
     restoreBusy = true;
     try {
       const restored = await invoke<boolean>('restore_backup', { masterPassword: restorePassword });
@@ -740,7 +1040,7 @@
         showToast('Backup restored');
       }
     } catch (cause) {
-      error = errorMessage(cause);
+      restoreError = errorMessage(cause);
     } finally {
       restoreBusy = false;
       restorePassword = '';
@@ -804,7 +1104,7 @@
       id: 'lock-vault',
       label: 'Lock vault',
       hint: 'Clear the clipboard and lock immediately',
-      icon: '⌑',
+      icon: 'lock',
       run: () => lockNow(),
     };
     const itemCommands: PaletteCommand[] = [];
@@ -915,7 +1215,6 @@
     if (entry.kind === 'alias') return '@';
     if (entry.kind === 'creditCard') return '$';
     if (entry.kind === 'identity') return 'ID';
-    if (entry.totpSecret) return '◷';
     return initials(entry.title);
   }
 
@@ -1009,12 +1308,25 @@
   }
 </script>
 
-<svg class="svg-definitions" aria-hidden="true" focusable="false">
-  <filter id="glass-refraction" x="-12%" y="-12%" width="124%" height="124%" color-interpolation-filters="sRGB">
-    <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves="1" seed="8" result="surface" />
-    <feDisplacementMap in="SourceGraphic" in2="surface" scale="2.2" xChannelSelector="R" yChannelSelector="G" />
-  </filter>
-</svg>
+{#snippet lockIcon(size = 16)}
+  <svg class="lock-icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+    <rect x="4.5" y="10" width="15" height="10.5" rx="2.4"></rect>
+    <path d="M8 10V7.5a4 4 0 0 1 8 0V10"></path>
+    <circle cx="12" cy="15.2" r="1.1" fill="currentColor" stroke="none"></circle>
+    <path d="M12 16.3v2"></path>
+  </svg>
+{/snippet}
+
+{#snippet itemLogo(entry: Entry, detail = false)}
+  <span class={detail ? 'detail-item-icon' : 'entry-icon'} class:note-icon={entry.kind === 'note' || entry.kind === 'alias'} class:has-image={!!entry.logo}>
+    {#if entry.logo}
+      <img class="item-logo-image" src={entry.logo} alt="" onerror={(event) => { (event.currentTarget as HTMLImageElement).style.display = 'none'; }} />
+    {:else}
+      <span class="item-logo-fallback" style={`--logo-hue:${monogramHue(entry.title || entry.url)}`}>{itemIcon(entry)}</span>
+    {/if}
+    {#if entry.totpSecret}<span class="item-logo-badge" aria-label="Authenticator enabled">◷</span>{/if}
+  </span>
+{/snippet}
 
 <div class="app-root">
 {#if mode === 'loading'}
@@ -1070,7 +1382,7 @@
         <div class="sidebar-footer">
           <span class="avatar">P</span>
           <span class="footer-copy"><strong>On this device</strong><small>Vault is unlocked</small></span>
-          <button class="icon-button lock-button" aria-label="Lock vault" title="Lock vault" onclick={lockNow}>⌑</button>
+          <button class="icon-button lock-button" aria-label="Lock vault" title="Lock vault" onclick={lockNow}>{@render lockIcon(16)}</button>
         </div>
       </div>
     </aside>
@@ -1108,7 +1420,7 @@
         {:else}
           {#each filteredEntries as entry (entry.id)}
             <button class="entry-row" class:selected={selectedId === entry.id} onclick={() => selectEntry(entry)} animate:flip={{ duration: reducedMotion ? 0 : motion.base, easing: easeOut }}>
-              <span class="entry-icon" class:note-icon={entry.kind === 'note' || entry.kind === 'alias'}>{itemIcon(entry)}</span>
+              {@render itemLogo(entry)}
               <span class="entry-copy"><strong>{entry.title}</strong><small>{entry.username || entry.email || entry.url || itemKindLabel(entry.kind, !!entry.totpSecret)}</small></span>
               {#if entry.favorite}<span class="favorite-star" aria-label="Favorite">★</span>{/if}
             </button>
@@ -1136,31 +1448,81 @@
           </header>
           <section class="settings-section" aria-labelledby="appearance-title">
             <div class="settings-section-heading">
-              <div><h3 id="appearance-title">Appearance</h3><p>Choose a theme for the vault interface.</p></div>
+              <div><h3 id="appearance-title">Appearance</h3><p>Follow your system or choose a palette. Appearance stays on this device.</p></div>
               <span class="settings-section-icon">◐</span>
             </div>
             <div class="theme-options" role="group" aria-label="Appearance theme">
-              <button class="theme-choice" class:chosen={theme === 'light'} aria-pressed={theme === 'light'} onclick={() => setTheme('light')}>
-                <span class="theme-preview theme-preview-light"><i></i><i></i><i></i></span>
-                <span class="theme-choice-copy"><strong>Light</strong><small>Soft, bright glass</small></span>
-                <span class="theme-check">{theme === 'light' ? '✓' : ''}</span>
+              <button class="theme-choice" class:chosen={themePreference.mode === 'system'} aria-pressed={themePreference.mode === 'system'} onclick={setSystemTheme}>
+                <span class="theme-preview" aria-hidden="true" style={themePreviewStyle(systemThemePreview())}>
+                  <i style={`background:${systemThemePreview().sidebar}`}></i>
+                  <i style={`background:${systemThemePreview().surface}`}></i>
+                  <i style={`background:${systemThemePreview().accent}`}></i>
+                </span>
+                <span class="theme-choice-copy"><strong>System</strong><small>Matches Windows or Linux appearance</small></span>
+                <span class="theme-check">{themePreference.mode === 'system' ? '✓' : ''}</span>
               </button>
-              <button class="theme-choice" class:chosen={theme === 'dark'} aria-pressed={theme === 'dark'} onclick={() => setTheme('dark')}>
-                <span class="theme-preview theme-preview-dark"><i></i><i></i><i></i></span>
-                <span class="theme-choice-copy"><strong>Dark</strong><small>Low-light glass</small></span>
-                <span class="theme-check">{theme === 'dark' ? '✓' : ''}</span>
-              </button>
-              <button class="theme-choice" class:chosen={theme === 'oled'} aria-pressed={theme === 'oled'} onclick={() => setTheme('oled')}>
-                <span class="theme-preview theme-preview-oled"><i></i><i></i><i></i></span>
-                <span class="theme-choice-copy"><strong>OLED</strong><small>Pure black surfaces</small></span>
-                <span class="theme-check">{theme === 'oled' ? '✓' : ''}</span>
-              </button>
+              {#each THEME_PRESETS as option (option.id)}
+                <button class="theme-choice" class:chosen={isPresetChosen(option.id)} aria-pressed={isPresetChosen(option.id)} onclick={() => setPresetTheme(option.id)}>
+                  <span class="theme-preview" aria-hidden="true" style={themePreviewStyle(option.preview)}>
+                    <i style={`background:${option.preview.sidebar}`}></i>
+                    <i style={`background:${option.preview.surface}`}></i>
+                    <i style={`background:${option.preview.accent}`}></i>
+                  </span>
+                  <span class="theme-choice-copy"><strong>{option.name}</strong><small>{option.description}</small></span>
+                  <span class="theme-check">{isPresetChosen(option.id) ? '✓' : ''}</span>
+                </button>
+              {/each}
             </div>
+            <div class="custom-theme-heading">
+              <div><h4>Your themes</h4><p>Build a palette from scratch and keep it on this device.</p></div>
+              <button class="secondary-button" type="button" onclick={openNewTheme}>+ New theme</button>
+            </div>
+            {#if customThemes.length}
+              <div class="theme-options" role="group" aria-label="Custom themes">
+                {#each customThemes as custom (custom.id)}
+                  <div class="custom-theme-card">
+                    <button class="theme-choice" class:chosen={isCustomChosen(custom.id)} aria-pressed={isCustomChosen(custom.id)} onclick={() => setCustomTheme(custom.id)}>
+                      <span class="theme-preview" aria-hidden="true" style={themePreviewStyle(previewForColors(custom.colors))}>
+                        <i style={`background:${custom.colors.sidebarBackground}`}></i>
+                        <i style={`background:${custom.colors.surface}`}></i>
+                        <i style={`background:${custom.colors.accent}`}></i>
+                      </span>
+                      <span class="theme-choice-copy"><strong>{custom.name}</strong><small>{custom.base === 'dark' ? 'Custom dark' : 'Custom light'} palette</small></span>
+                      <span class="theme-check">{isCustomChosen(custom.id) ? '✓' : ''}</span>
+                    </button>
+                    <div class="custom-theme-actions">
+                      <button type="button" class="text-action" aria-label={`Edit ${custom.name}`} title={`Edit ${custom.name}`} onclick={() => openEditTheme(custom)}>Edit</button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="theme-empty">No custom themes yet. Create one to make Passvault yours.</p>
+            {/if}
+          </section>
+          <section class="settings-section" aria-labelledby="logos-title">
+            <div class="settings-section-heading">
+              <div><h3 id="logos-title">Item logos</h3><p>Show website logos next to your items.</p></div>
+              <span class="settings-section-icon">▧</span>
+            </div>
+            <label class="keep-unlocked-choice">
+              <input type="checkbox" bind:checked={fetchLogosEnabled} onchange={(event) => setFetchLogosEnabled(event.currentTarget.checked)} />
+              <span class="keep-unlocked-copy"><strong>Fetch website logos automatically</strong><small>When you save an item with a website, Passvault fetches its logo in the background. Off by default.</small></span>
+            </label>
+            <div class="settings-inline-control">
+              <label for="logo-provider">Logo source</label>
+              <select id="logo-provider" value={logoProvider} onchange={(event) => setLogoProvider(event.currentTarget.value as LogoProvider)}>
+                <option value="icon_horse">Icon Horse</option>
+                <option value="google">Google favicons</option>
+              </select>
+              <button class="secondary-button" type="button" disabled={logoBatchBusy} onclick={fetchMissingLogos}>{logoBatchBusy ? (logoBatchProgress || 'Working…') : 'Fetch missing logos'}</button>
+            </div>
+            <p class="unlock-note">Only the website domain is sent to the selected provider; no vault data is shared. Fetched logos are stored in your encrypted vault. You can also fetch or upload a logo in the item editor.</p>
           </section>
           <section class="settings-section" aria-labelledby="unlock-title">
             <div class="settings-section-heading">
               <div><h3 id="unlock-title">Unlock behavior</h3><p>Choose when Passvault asks for your master password.</p></div>
-              <span class="settings-section-icon">⌑</span>
+              <span class="settings-section-icon">{@render lockIcon(16)}</span>
             </div>
             <label class="keep-unlocked-choice">
               <input type="checkbox" bind:checked={keepUnlocked} onchange={(event) => void setKeepUnlocked(event.currentTarget.checked)} />
@@ -1173,7 +1535,7 @@
               <div><h3 id="import-title">Import data</h3><p>Bring your saved logins into Passvault.</p></div>
               <span class="settings-section-icon">↥</span>
             </div>
-            <label class="import-button refractive-glass">
+            <label class="import-button">
               <span class="import-icon">↥</span>
               <span><strong>Import from Proton Pass</strong><small>Select your Proton Pass CSV export</small></span>
               <span class="import-arrow">→</span>
@@ -1195,13 +1557,13 @@
         </header>
         <div class="detail-content">
           <div class="item-heading">
-            <span class="detail-item-icon">{itemIcon(selected)}</span>
+            {@render itemLogo(selected, true)}
             <div><h2>{selected.title}</h2><p>{itemKindLabel(selected.kind, !!selected.totpSecret)}</p></div>
             <button class="favorite-toggle" class:marked={selected.favorite} aria-label={selected.favorite ? 'Remove favorite' : 'Add favorite'} title="Toggle favorite" onclick={() => toggleFavorite(selected!)}>{selected.favorite ? '★' : '☆'}</button>
           </div>
 
           {#if selected.totpSecret}
-            <div class="totp-card refractive-glass">
+            <div class="totp-card">
               <span class="totp-icon">◷</span>
               <div class="totp-content">
                 <div class="totp-heading"><span class="totp-label">2FA TOKEN (TOTP)</span></div>
@@ -1241,7 +1603,6 @@
       {/key}
     </section>
 
-    {#if error}<div class="app-error" role="alert" transition:fade={{ duration: reducedMotion ? 0 : motion.fast }}><span>{error}</span><button aria-label="Dismiss error" onclick={() => error = ''}>×</button></div>{/if}
     {#if lockWarning}
       <div class="lock-warning" role="status" transition:fly={{ y: reducedMotion ? 0 : 12, duration: reducedMotion ? 0 : motion.base, easing: easeOut }}>
         <span class="lock-warning-dot" aria-hidden="true"></span>
@@ -1280,6 +1641,21 @@
         </header>
         <h2 id="editor-title" class="sr-only">{editing.id ? `Edit ${entryNoun(editing.kind)}` : `New ${entryNoun(editing.kind)}`}</h2>
         <label class="composer-title-field"><span>Title</span><input bind:value={editing.title} placeholder={`Untitled ${entryNoun(editing.kind)}`} required /></label>
+        <section class="composer-logo-picker" aria-label="Item logo">
+          {@render itemLogo(editing, true)}
+          <div class="composer-logo-copy">
+            <strong>Item logo</strong>
+            <p>{editing.logo ? (editing.logoMode === 'custom' ? 'Custom image' : 'Website logo') : 'Use a website logo or upload your own.'}</p>
+            <div class="composer-logo-actions">
+              <label class="text-action logo-upload">
+                Upload
+                <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onclick={() => nativeDialogOpen = true} onchange={handleLogoUpload} />
+              </label>
+              {#if editing.url}<button type="button" class="text-action" disabled={logoFetching} onclick={fetchLogoForEditing}>{logoFetching ? 'Fetching…' : 'Fetch logo'}</button>{/if}
+              {#if editing.logo}<button type="button" class="text-action" onclick={removeLogo}>Remove</button>{/if}
+            </div>
+          </div>
+        </section>
         {#if editing.kind === 'login'}
           <section class="composer-card" aria-label="Login credentials">
             <label class="composer-row"><span class="composer-row-icon" aria-hidden="true">♙</span><span class="composer-row-content"><strong>Email or username</strong><input value={loginIdentifier} oninput={(event) => setLoginIdentifier(event.currentTarget.value)} autocomplete="username" list="saved-email-suggestions" placeholder="Enter email or username" /></span></label>
@@ -1342,7 +1718,7 @@
       <div class="import-summary"><span class="import-summary-icon">↥</span><div><strong>{importPreview.entries.length} {importPreview.entries.length === 1 ? 'item found' : 'items found'}</strong><p>These entries will be encrypted in your local vault.</p></div></div>
       <div class="preview-list">
         {#each importPreview.entries.slice(0, 8) as entry}
-          <div class="preview-entry"><span class="entry-icon">{itemIcon(entry)}</span><div><strong>{entry.title}</strong><small>{entry.username || entry.email || entry.url || itemKindLabel(entry.kind)}</small></div><span class="preview-fields">{importPreview.duplicateIds.includes(entry.id) ? 'Possible duplicate' : [entry.email && 'email', entry.password && 'password', entry.notes && 'notes', entry.totpSecret && '2FA'].filter(Boolean).join(' · ')}</span></div>
+          <div class="preview-entry">{@render itemLogo(entry)}<div><strong>{entry.title}</strong><small>{entry.username || entry.email || entry.url || itemKindLabel(entry.kind)}</small></div><span class="preview-fields">{importPreview.duplicateIds.includes(entry.id) ? 'Possible duplicate' : [entry.email && 'email', entry.password && 'password', entry.notes && 'notes', entry.totpSecret && '2FA'].filter(Boolean).join(' · ')}</span></div>
         {/each}
         {#if importPreview.entries.length > 8}<p class="more-items">and {importPreview.entries.length - 8} more…</p>{/if}
       </div>
@@ -1356,14 +1732,14 @@
 {/if}
 
 {#if restoreOpen}
-  <div class="modal-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget && !restoreBusy) restoreOpen = false; }} in:fade={{ duration: reducedMotion ? 0 : motion.fast }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="restore-title" tabindex="-1" use:dialogAction={() => { if (!restoreBusy) restoreOpen = false; }} in:fly={{ y: reducedMotion ? 0 : 18, duration: reducedMotion ? 0 : motion.slow, easing: easeSpring }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
-      <header class="modal-header"><div><span class="eyebrow">RESTORE BACKUP</span><h2 id="restore-title">Restore an encrypted backup</h2><p class="editor-subtitle">Restoring replaces this device’s current vault.</p></div><button class="icon-button" aria-label="Close" disabled={restoreBusy} onclick={() => restoreOpen = false}>×</button></header>
+  <div class="modal-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget && !restoreBusy) closeRestore(); }} in:fade={{ duration: reducedMotion ? 0 : motion.fast }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="restore-title" tabindex="-1" use:dialogAction={() => { if (!restoreBusy) closeRestore(); }} in:fly={{ y: reducedMotion ? 0 : 18, duration: reducedMotion ? 0 : motion.slow, easing: easeSpring }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+      <header class="modal-header"><div><span class="eyebrow">RESTORE BACKUP</span><h2 id="restore-title">Restore an encrypted backup</h2><p class="editor-subtitle">Restoring replaces this device’s current vault.</p></div><button class="icon-button" aria-label="Close" disabled={restoreBusy} onclick={closeRestore}>×</button></header>
       <form onsubmit={confirmRestore} class="editor-form">
         <label>Backup master password<input type="password" bind:value={restorePassword} autocomplete="current-password" required /></label>
         <p class="field-hint">Use the master password that was active when this backup was created.</p>
-        {#if error}<p class="error-message">{error}</p>{/if}
-        <footer class="modal-footer"><button type="button" class="secondary-button" disabled={restoreBusy} onclick={() => restoreOpen = false}>Cancel</button><button class="primary-button" type="submit" disabled={restoreBusy || !restorePassword}>{restoreBusy ? 'Restoring…' : 'Choose backup and restore'} <span aria-hidden="true">↥</span></button></footer>
+        {#if restoreError}<p class="error-message">{restoreError}</p>{/if}
+        <footer class="modal-footer"><button type="button" class="secondary-button" disabled={restoreBusy} onclick={closeRestore}>Cancel</button><button class="primary-button" type="submit" disabled={restoreBusy || !restorePassword}>{restoreBusy ? 'Restoring…' : 'Choose backup and restore'} <span aria-hidden="true">↥</span></button></footer>
       </form>
     </div>
   </div>
@@ -1380,7 +1756,7 @@
       <div class="command-list" role="listbox" aria-label="Commands" bind:this={commandList}>
         {#each commandResults as command, index (command.id)}
           <button type="button" class="command-item" class:active={index === commandIndex} role="option" aria-selected={index === commandIndex} onmouseenter={() => commandIndex = index} onclick={() => runPaletteCommand(command)}>
-            <span class="command-icon" aria-hidden="true">{command.icon}</span>
+            <span class="command-icon" aria-hidden="true">{#if command.icon === 'lock'}{@render lockIcon(15)}{:else}{command.icon}{/if}</span>
             <span class="command-copy"><strong>{command.label}</strong><small>{command.hint}</small></span>
             {#if index === commandIndex}<span class="command-enter" aria-hidden="true">↵</span>{/if}
           </button>
@@ -1389,6 +1765,71 @@
         {/each}
       </div>
       <footer class="command-footer"><span><kbd>↑</kbd><kbd>↓</kbd> navigate</span><span><kbd>↵</kbd> run</span><span><kbd>Ctrl</kbd><kbd>K</kbd> toggle</span></footer>
+    </div>
+  </div>
+{/if}
+
+{#if themeEditorOpen}
+  <div class="modal-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) closeThemeEditor(); }} in:fade={{ duration: reducedMotion ? 0 : motion.fast }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+    <div class="modal theme-editor-modal" role="dialog" aria-modal="true" aria-labelledby="theme-editor-title" tabindex="-1" use:dialogAction={closeThemeEditor} in:fly={{ y: reducedMotion ? 0 : 18, duration: reducedMotion ? 0 : motion.slow, easing: easeSpring }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+      <header class="modal-header">
+        <div><span class="eyebrow">APPEARANCE</span><h2 id="theme-editor-title">{themeDraftExists ? 'Edit theme' : 'New theme'}</h2><p class="editor-subtitle">Colors stay on this device and never affect vault encryption.</p></div>
+        <button class="icon-button" aria-label="Close" onclick={closeThemeEditor}>×</button>
+      </header>
+      <div class="theme-editor-body">
+        <div class="theme-editor-form">
+          <label class="theme-name-field">Theme name<input bind:value={themeDraft.name} maxlength="40" placeholder="My theme" data-autofocus /></label>
+          <fieldset class="theme-base-choice">
+            <legend>Base</legend>
+            <label><input type="radio" bind:group={themeDraft.base} value="light" /> Light</label>
+            <label><input type="radio" bind:group={themeDraft.base} value="dark" /> Dark</label>
+          </fieldset>
+          <div class="theme-color-grid">
+            {#each CUSTOM_THEME_COLOR_FIELDS as field (field.key)}
+              <label class="theme-color-field">
+                <span>{field.label}</span>
+                <span class="theme-color-input">
+                  <input type="color" bind:value={themeDraft.colors[field.key]} />
+                  <code>{themeDraft.colors[field.key]}</code>
+                </span>
+              </label>
+            {/each}
+          </div>
+          <button type="button" class="secondary-button theme-reset" onclick={resetThemeDraftColors}>Reset to base colors</button>
+          {#if themeEditorError}<p class="error-message">{themeEditorError}</p>{/if}
+        </div>
+        <div class="theme-editor-preview" aria-hidden="true" style={`--preview-bg:${themeDraft.colors.appBackground}; --preview-surface:${themeDraft.colors.surface}; --preview-soft:${themeDraft.colors.surfaceSoft}; --preview-line:${themeDraft.colors.line}; --preview-text:${themeDraft.colors.textPrimary}; --preview-muted:${themeDraft.colors.textSecondary}; --preview-accent:${themeDraft.colors.accent}; --preview-sidebar:${themeDraft.colors.sidebarBackground}; --preview-sidebar-text:${themeDraft.colors.sidebarText};`}>
+          <aside><strong>pv</strong><i></i><i></i><i></i></aside>
+          <div class="preview-list"><strong>Vault</strong><i></i><i></i><i></i></div>
+          <div class="preview-detail"><strong>Preview</strong><span></span><span></span><span></span><button type="button" tabindex="-1">Save</button></div>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        {#if themeDraftExists}
+          <button type="button" class="secondary-button danger-hover" onclick={deleteThemeDraft}>Delete</button>
+          <button type="button" class="secondary-button" onclick={duplicateThemeDraft}>Duplicate</button>
+        {/if}
+        <button type="button" class="secondary-button" onclick={closeThemeEditor}>Cancel</button>
+        <button type="button" class="primary-button" onclick={saveThemeDraft}>Save theme <span>↗</span></button>
+      </footer>
+    </div>
+  </div>
+{/if}
+
+{#if appDialog}
+  <div class="dialog-backdrop" role="presentation" onclick={(event) => { if (event.target === event.currentTarget) closeAppDialog(); }} in:fade={{ duration: reducedMotion ? 0 : motion.fast }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+    <div class="app-dialog" role="alertdialog" aria-modal="true" aria-labelledby="app-dialog-title" aria-describedby="app-dialog-message" tabindex="-1" use:dialogAction={closeAppDialog} in:fly={{ y: reducedMotion ? 0 : 14, duration: reducedMotion ? 0 : motion.slow, easing: easeSpring }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }}>
+      <span class="dialog-icon" class:error={appDialog.kind === 'error'} class:confirm={appDialog.kind === 'confirm'} class:success={appDialog.kind === 'success'} aria-hidden="true">
+        {#if appDialog.kind === 'success'}✓{:else if appDialog.kind === 'error'}!{:else if appDialog.kind === 'confirm'}?{:else}i{/if}
+      </span>
+      <div class="dialog-copy">
+        <h2 id="app-dialog-title">{appDialog.title}</h2>
+        <p id="app-dialog-message">{appDialog.message}</p>
+      </div>
+      <div class="dialog-actions">
+        {#if appDialog.cancelLabel}<button type="button" class="secondary-button" data-autofocus={appDialog.kind === 'confirm' ? '' : undefined} onclick={closeAppDialog}>{appDialog.cancelLabel}</button>{/if}
+        <button type="button" class="primary-button" class:danger={appDialog.kind === 'confirm'} data-autofocus={appDialog.kind !== 'confirm' ? '' : undefined} onclick={confirmAppDialog}>{appDialog.confirmLabel}</button>
+      </div>
     </div>
   </div>
 {/if}

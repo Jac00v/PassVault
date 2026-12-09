@@ -66,6 +66,10 @@ struct VaultEntry {
     favorite: bool,
     kind: String,
     #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    logo_mode: String,
+    #[serde(default)]
     source_vault: String,
     #[serde(default)]
     source_created_at: String,
@@ -87,6 +91,8 @@ impl Drop for VaultEntry {
         self.card_expiry.zeroize();
         self.card_cvv.zeroize();
         self.card_pin.zeroize();
+        self.logo.zeroize();
+        self.logo_mode.zeroize();
         self.source_vault.zeroize();
         self.source_created_at.zeroize();
         self.source_modified_at.zeroize();
@@ -261,6 +267,36 @@ fn lock_state(
         .unlocked
         .lock()
         .map_err(|_| "Vault state is unavailable; restart the app".to_string())
+}
+
+const MAX_LOGO_DATA_URL_LEN: usize = 200_000;
+
+fn validate_logo(logo: &str, logo_mode: &str) -> Result<(), String> {
+    if logo.is_empty() {
+        if logo_mode.is_empty() || logo_mode == "auto" {
+            return Ok(());
+        }
+        return Err("Logo mode must be empty when no logo is set".to_string());
+    }
+    if logo.len() > MAX_LOGO_DATA_URL_LEN {
+        return Err("The logo image is too large".to_string());
+    }
+    if !matches!(logo_mode, "custom" | "auto") {
+        return Err("Logo mode must be custom or auto".to_string());
+    }
+    let Some((metadata, _)) = logo.split_once(";base64,") else {
+        return Err("Logo data must be a base64 data URL".to_string());
+    };
+    let Some(mime) = metadata.strip_prefix("data:") else {
+        return Err("Logo data must be a base64 data URL".to_string());
+    };
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/x-icon" | "image/vnd.microsoft.icon"
+    ) {
+        return Err("Logo images must be PNG, JPEG, WebP, GIF, or ICO".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -515,6 +551,7 @@ fn save_entry(
     if entry.kind.is_empty() {
         entry.kind = "login".to_string();
     }
+    validate_logo(&entry.logo, &entry.logo_mode)?;
 
     let mut guard = lock_state(&state)?;
     let vault = guard
@@ -794,6 +831,8 @@ fn preview_csv(
             card_pin: String::new(),
             favorite,
             kind: kind.to_string(),
+            logo: String::new(),
+            logo_mode: String::new(),
             source_vault,
             source_created_at,
             source_modified_at,
@@ -990,6 +1029,7 @@ fn import_entries(
         if incoming.kind.is_empty() {
             incoming.kind = "login".to_string();
         }
+        validate_logo(&incoming.logo, &incoming.logo_mode)?;
         let is_duplicate = duplicate_ids.contains(&incoming.id);
         if mode == "skip" && is_duplicate {
             result.skipped += 1;
@@ -1050,6 +1090,11 @@ fn merge_entry(existing: &mut VaultEntry, incoming: &VaultEntry) {
     }
     if !incoming.kind.is_empty() {
         existing.kind.clone_from(&incoming.kind);
+    }
+    let has_custom_logo = existing.logo_mode == "custom" && !existing.logo.is_empty();
+    if !has_custom_logo && !incoming.logo.is_empty() {
+        existing.logo.clone_from(&incoming.logo);
+        existing.logo_mode.clone_from(&incoming.logo_mode);
     }
     existing.favorite |= incoming.favorite;
 }
@@ -1263,6 +1308,143 @@ fn restore_backup(
     Ok(true)
 }
 
+const LOGO_FETCH_MAX_BYTES: usize = 256 * 1024;
+
+fn normalize_logo_domain(value: &str) -> Result<String, String> {
+    let domain = value.trim().to_ascii_lowercase();
+    if domain.is_empty() || domain.len() > 253 {
+        return Err("Enter a valid website domain".to_string());
+    }
+    if domain.chars().any(|character| {
+        character.is_whitespace()
+            || character.is_control()
+            || matches!(character, '/' | ':' | '@' | '\\')
+    }) {
+        return Err("Enter a valid website domain".to_string());
+    }
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        return Err("Logo lookup requires a public website domain".to_string());
+    }
+    if domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.ends_with(".internal")
+    {
+        return Err("Logo lookup requires a public website domain".to_string());
+    }
+    if !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err("Enter a valid website domain".to_string());
+    }
+    if !domain
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '.')
+    {
+        return Err("Enter a valid website domain".to_string());
+    }
+    Ok(domain)
+}
+
+fn logo_provider_url(provider: &str, domain: &str) -> String {
+    match provider {
+        "google" => format!("https://www.google.com/s2/favicons?domain={domain}&sz=128"),
+        _ => format!("https://icon.horse/icon/{domain}"),
+    }
+}
+
+fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    let header = content_type.unwrap_or("").to_ascii_lowercase();
+    if header.contains("svg") {
+        return None;
+    }
+    if header.contains("png") {
+        return Some("image/png");
+    }
+    if header.contains("jpeg") || header.contains("jpg") {
+        return Some("image/jpeg");
+    }
+    if header.contains("webp") {
+        return Some("image/webp");
+    }
+    if header.contains("gif") {
+        return Some("image/gif");
+    }
+    if header.contains("icon") {
+        return Some("image/x-icon");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some("image/x-icon");
+    }
+    None
+}
+
+async fn fetch_logo_from(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .user_agent("Passvault/0.2")
+        .build()
+        .ok()?;
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length as usize > LOGO_FETCH_MAX_BYTES)
+    {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > LOGO_FETCH_MAX_BYTES {
+        return None;
+    }
+    let mime = detect_image_mime(&bytes, content_type.as_deref())?;
+    Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
+#[tauri::command]
+async fn fetch_site_logo(
+    window: tauri::WebviewWindow,
+    domain: String,
+    provider: Option<String>,
+) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Err("Logo lookup is only available from the vault window".to_string());
+    }
+    let domain = normalize_logo_domain(&domain)?;
+    let provider = provider.unwrap_or_else(|| "icon_horse".to_string());
+    let primary = logo_provider_url(&provider, &domain);
+    if let Some(logo) = fetch_logo_from(&primary).await {
+        return Ok(Some(logo));
+    }
+    let fallback = if provider == "google" {
+        logo_provider_url("icon_horse", &domain)
+    } else {
+        logo_provider_url("google", &domain)
+    };
+    Ok(fetch_logo_from(&fallback).await)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -1306,6 +1488,7 @@ pub fn run() {
             generate_password,
             export_backup,
             restore_backup,
+            fetch_site_logo,
             qr_scan::scan_qr_from_screen,
             qr_scan::qr_overlay_frame,
             qr_scan::qr_overlay_ready,
@@ -1511,6 +1694,67 @@ mod tests {
         assert!(entry.card_expiry.is_empty());
         assert!(entry.card_cvv.is_empty());
         assert!(entry.card_pin.is_empty());
+        assert!(entry.logo.is_empty());
+        assert!(entry.logo_mode.is_empty());
+    }
+
+    #[test]
+    fn logo_data_urls_are_validated() {
+        assert!(validate_logo("data:image/png;base64,AAAA", "custom").is_ok());
+        assert!(validate_logo("", "").is_ok());
+        assert!(validate_logo("", "auto").is_ok());
+        assert!(validate_logo("data:image/svg+xml;base64,AAAA", "auto").is_err());
+        assert!(validate_logo("data:image/png;base64,AAAA", "").is_err());
+        assert!(validate_logo("https://example.com/logo.png", "auto").is_err());
+        assert!(validate_logo(
+            &format!("data:image/png;base64,{}", "A".repeat(200_001)),
+            "auto"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn merge_preserves_custom_logo_and_accepts_auto_updates() {
+        let mut existing = VaultEntry::default();
+        existing.logo = "custom-logo".to_string();
+        existing.logo_mode = "custom".to_string();
+        let mut incoming = VaultEntry::default();
+        incoming.logo = "auto-logo".to_string();
+        incoming.logo_mode = "auto".to_string();
+        merge_entry(&mut existing, &incoming);
+        assert_eq!(existing.logo, "custom-logo");
+
+        existing.logo_mode = "auto".to_string();
+        merge_entry(&mut existing, &incoming);
+        assert_eq!(existing.logo, "auto-logo");
+        assert_eq!(existing.logo_mode, "auto");
+
+        existing.logo = String::new();
+        existing.logo_mode = String::new();
+        merge_entry(&mut existing, &incoming);
+        assert_eq!(existing.logo, "auto-logo");
+        assert_eq!(existing.logo_mode, "auto");
+    }
+
+    #[test]
+    fn logo_domain_validation_rejects_local_and_invalid_hosts() {
+        assert_eq!(normalize_logo_domain("GitHub.com").unwrap(), "github.com");
+        for invalid in [
+            "localhost",
+            "127.0.0.1",
+            "printer.local",
+            "https://github.com",
+            "github.com/path",
+            "github.com:443",
+            "nodot",
+            "user@example.com",
+            "exa mple.com",
+        ] {
+            assert!(
+                normalize_logo_domain(invalid).is_err(),
+                "{invalid} should be rejected"
+            );
+        }
     }
 
     #[test]
