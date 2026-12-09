@@ -1654,7 +1654,7 @@ button:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 2px
 .entry-icon,
 .detail-item-icon { position: relative; overflow: hidden; }
 .entry-icon.has-image,
-.detail-item-icon.has-image { background: #fff; padding: 0; }
+.detail-item-icon.has-image { background: transparent; padding: 0; }
 .item-logo-image { display: block; width: 100%; height: 100%; object-fit: contain; }
 .item-logo-fallback {
   display: grid;

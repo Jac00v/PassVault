@@ -101,8 +101,6 @@ export async function resizeLogoFile(file: File): Promise<string> {
   canvas.height = size;
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Could not process the image.');
-  context.fillStyle = '#ffffff';
-  context.fillRect(0, 0, size, size);
   const scale = Math.min(size / source.width, size / source.height);
   const width = Math.max(1, Math.round(source.width * scale));
   const height = Math.max(1, Math.round(source.height * scale));

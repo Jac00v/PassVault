@@ -3280,6 +3280,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
+ "tokio",
  "totp-rs",
  "unicode-general-category",
  "url",

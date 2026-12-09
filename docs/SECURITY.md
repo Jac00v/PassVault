@@ -64,9 +64,11 @@ This document describes the implementation observed in the repository. It is not
 
 - Logo lookup is off by default. It happens only when the user enables automatic lookup in Settings or clicks Fetch logo / Fetch missing logos.
 - Only the website domain is sent to a fixed provider (Icon Horse, with Google favicons as a fallback). No vault contents, entry titles, usernames, passwords, or TOTP secrets are sent.
-- `fetch_site_logo` is only callable from the main vault window and rejects localhost, `.local`/`.internal`, IP literals, ports, paths, and malformed hosts. Requests use a 5-second timeout and a 256 KB response cap. Only raster image types are accepted; SVG responses are rejected.
+- `fetch_site_logo` is only callable from the main vault window and rejects localhost, `.local`/`.internal`, IP literals, ports, paths, and malformed hosts. The provider argument is restricted to `icon_horse` or `google`; any other value is rejected.
+- Requests use a 5-second timeout, a 256 KB response cap, and a DNS resolver that rejects non-public resolved addresses. Redirects are followed only to an HTTPS allowlist of provider hosts (including Google's `gstatic.com` CDN) and only for a small number of hops; other redirects are rejected.
+- Image type is determined from the response bytes, not a trusted header. Only raster image types are accepted; SVG and unknown formats are rejected.
 - Fetched and uploaded logos are stored as data URLs in the encrypted vault and are included in encrypted backups. The UI does not load remote image URLs, so the existing `img-src 'self' data:` CSP remains sufficient.
-- Logo fields are validated in `save_entry` and `import_entries`: data-URL MIME allowlist (PNG/JPEG/WebP/GIF/ICO), maximum length, and `custom`/`auto` mode.
+- Logo fields are validated in `save_entry` and `import_entries`: the data URL must decode as valid base64, the decoded bytes must be non-empty, under the size cap, and match the declared MIME type, and the mode must be `custom` or `auto`. MIME types are allowlisted to PNG/JPEG/WebP/GIF/ICO; SVG and unknown formats are rejected.
 - This is an optional network path; all other vault operations remain local.
 
 ## Required Care For Changes
@@ -83,7 +85,7 @@ This document describes the implementation observed in the repository. It is not
 
 ## Relevant Tests
 
-Rust unit tests in `src-tauri/src/lib.rs` exercise CSV field mapping and duplicate behavior, TOTP values/URI parsing, password generation rules, encrypted-vault round trips and wrong-password rejection, and defaults for older entry fields. `src-tauri/src/qr_scan.rs` adds tests for synthetic QR decoding, region validation, payload rejection, label sanitization, and the scanned-secret storage rule. Run them with:
+Rust unit tests in `src-tauri/src/lib.rs` exercise CSV field mapping and duplicate behavior, TOTP values/URI parsing, password generation rules, encrypted-vault round trips and wrong-password rejection, defaults for older entry fields, logo data-URL/byte validation, provider allowlisting, and private/reserved address rejection. `src-tauri/src/qr_scan.rs` adds tests for synthetic QR decoding, region validation, payload rejection, label sanitization, and the scanned-secret storage rule. Run them with:
 
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml

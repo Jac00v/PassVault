@@ -10,8 +10,9 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Write,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tauri::Manager;
 use totp_rs::{Algorithm as TotpAlgorithm, TOTP};
@@ -270,6 +271,7 @@ fn lock_state(
 }
 
 const MAX_LOGO_DATA_URL_LEN: usize = 200_000;
+const MAX_LOGO_IMAGE_BYTES: usize = 150_000;
 
 fn validate_logo(logo: &str, logo_mode: &str) -> Result<(), String> {
     if logo.is_empty() {
@@ -284,17 +286,33 @@ fn validate_logo(logo: &str, logo_mode: &str) -> Result<(), String> {
     if !matches!(logo_mode, "custom" | "auto") {
         return Err("Logo mode must be custom or auto".to_string());
     }
-    let Some((metadata, _)) = logo.split_once(";base64,") else {
+    let Some((metadata, payload)) = logo.split_once(";base64,") else {
         return Err("Logo data must be a base64 data URL".to_string());
     };
     let Some(mime) = metadata.strip_prefix("data:") else {
         return Err("Logo data must be a base64 data URL".to_string());
     };
-    if !matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/x-icon" | "image/vnd.microsoft.icon"
-    ) {
-        return Err("Logo images must be PNG, JPEG, WebP, GIF, or ICO".to_string());
+    let declared = normalize_logo_mime(mime)
+        .ok_or_else(|| "Logo images must be PNG, JPEG, WebP, GIF, or ICO".to_string())?;
+    if payload.is_empty() {
+        return Err("Logo image data is empty".to_string());
+    }
+    let bytes = BASE64
+        .decode(payload)
+        .map_err(|_| "Logo data URL contains invalid base64".to_string())?;
+    if bytes.is_empty() {
+        return Err("Logo image data is empty".to_string());
+    }
+    if bytes.len() > MAX_LOGO_IMAGE_BYTES {
+        return Err("The logo image is too large".to_string());
+    }
+    if looks_like_svg(&bytes) {
+        return Err("SVG logos are not supported".to_string());
+    }
+    let detected = detect_image_mime(&bytes)
+        .ok_or_else(|| "Logo images must be PNG, JPEG, WebP, GIF, or ICO".to_string())?;
+    if declared != detected {
+        return Err("Logo image data does not match its declared type".to_string());
     }
     Ok(())
 }
@@ -1376,6 +1394,12 @@ fn normalize_logo_domain(value: &str) -> Result<String, String> {
     if domain.parse::<std::net::IpAddr>().is_ok() {
         return Err("Logo lookup requires a public website domain".to_string());
     }
+    if domain
+        .split('.')
+        .all(|label| !label.is_empty() && label.chars().all(|character| character.is_ascii_digit()))
+    {
+        return Err("Logo lookup requires a public website domain".to_string());
+    }
     if domain == "localhost"
         || domain.ends_with(".localhost")
         || domain.ends_with(".local")
@@ -1399,54 +1423,175 @@ fn normalize_logo_domain(value: &str) -> Result<String, String> {
     Ok(domain)
 }
 
-fn logo_provider_url(provider: &str, domain: &str) -> String {
+fn logo_provider_url(provider: &str, domain: &str) -> Result<String, String> {
     match provider {
-        "google" => format!("https://www.google.com/s2/favicons?domain={domain}&sz=128"),
-        _ => format!("https://icon.horse/icon/{domain}"),
+        "icon_horse" => Ok(format!("https://icon.horse/icon/{domain}")),
+        "google" => Ok(format!(
+            "https://www.google.com/s2/favicons?domain={domain}&sz=128"
+        )),
+        _ => Err("Unknown logo provider".to_string()),
     }
 }
 
-fn detect_image_mime(bytes: &[u8], content_type: Option<&str>) -> Option<&'static str> {
-    let header = content_type.unwrap_or("").to_ascii_lowercase();
-    if header.contains("svg") {
-        return None;
+fn logo_redirect_host_allowed(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "icon.horse" | "google.com" | "www.google.com" | "gstatic.com"
+    ) || host.ends_with(".gstatic.com")
+}
+
+fn logo_request_host_allowed(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "icon.horse" | "google.com" | "www.google.com"
+    )
+}
+
+fn logo_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5
+            || attempt.url().scheme() != "https"
+            || !attempt
+                .url()
+                .host_str()
+                .is_some_and(logo_redirect_host_allowed)
+        {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+fn normalize_logo_mime(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        "image/gif" => Some("image/gif"),
+        "image/x-icon" | "image/vnd.microsoft.icon" | "image/ico" => Some("image/x-icon"),
+        _ => None,
     }
-    if header.contains("png") {
-        return Some("image/png");
-    }
-    if header.contains("jpeg") || header.contains("jpg") {
-        return Some("image/jpeg");
-    }
-    if header.contains("webp") {
-        return Some("image/webp");
-    }
-    if header.contains("gif") {
-        return Some("image/gif");
-    }
-    if header.contains("icon") {
-        return Some("image/x-icon");
-    }
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(prefix);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"\x00\x00\x01\x00") {
+        Some("image/x-icon")
+    } else {
+        None
     }
-    if bytes.starts_with(b"\xff\xd8\xff") {
-        return Some("image/jpeg");
+}
+
+fn is_public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            !(address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || address.is_documentation()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                || octets[0] >= 240)
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let segments = address.segments();
+            (segments[0] & 0xe000) == 0x2000
+                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+                && !(segments[0] == 0x2001 && segments[1] == 0)
+                && !(segments[0] == 0x2001 && segments[1] == 2)
+                && !(segments[0] == 0x2002)
+        }
     }
-    if bytes.starts_with(b"GIF8") {
-        return Some("image/gif");
+}
+
+fn public_socket_addresses(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut public = Vec::new();
+    for address in addresses {
+        if !is_public_ip(address.ip()) {
+            return Err("Logo provider resolved to a non-public address".to_string());
+        }
+        public.push(address);
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
+    if public.is_empty() {
+        return Err("Logo provider did not resolve to a public address".to_string());
     }
-    if bytes.starts_with(b"\x00\x00\x01\x00") {
-        return Some("image/x-icon");
+    Ok(public)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PublicOnlyResolver;
+
+fn logo_resolver_error(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::other(message.into()))
+}
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let lookup = tokio::task::spawn_blocking(move || {
+                (host.as_str(), 0_u16)
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.collect::<Vec<SocketAddr>>())
+            })
+            .await;
+            let addresses = match lookup {
+                Ok(Ok(addresses)) => addresses,
+                Ok(Err(error)) => {
+                    return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                Err(error) => {
+                    return Err(Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
+            let public = public_socket_addresses(addresses).map_err(logo_resolver_error)?;
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
     }
-    None
 }
 
 async fn fetch_logo_from(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    if url.scheme() != "https"
+        || !url
+            .host_str()
+            .is_some_and(logo_request_host_allowed)
+    {
+        return None;
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
+        .redirect(logo_redirect_policy())
+        .dns_resolver(Arc::new(PublicOnlyResolver))
         .user_agent("Passvault/0.2")
         .build()
         .ok()?;
@@ -1465,11 +1610,23 @@ async fn fetch_logo_from(url: &str) -> Option<String> {
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    if content_type
+        .as_deref()
+        .is_some_and(|value| value.to_ascii_lowercase().contains("svg"))
+    {
+        return None;
+    }
+    let declared_mime = content_type
+        .as_deref()
+        .and_then(|value| value.split(';').next().and_then(normalize_logo_mime));
     let bytes = response.bytes().await.ok()?;
     if bytes.is_empty() || bytes.len() > LOGO_FETCH_MAX_BYTES {
         return None;
     }
-    let mime = detect_image_mime(&bytes, content_type.as_deref())?;
+    let mime = detect_image_mime(&bytes)?;
+    if declared_mime.is_some_and(|declared| declared != mime) {
+        return None;
+    }
     Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
 }
 
@@ -1484,15 +1641,16 @@ async fn fetch_site_logo(
     }
     let domain = normalize_logo_domain(&domain)?;
     let provider = provider.unwrap_or_else(|| "icon_horse".to_string());
-    let primary = logo_provider_url(&provider, &domain);
+    let primary = logo_provider_url(&provider, &domain)?;
     if let Some(logo) = fetch_logo_from(&primary).await {
         return Ok(Some(logo));
     }
-    let fallback = if provider == "google" {
-        logo_provider_url("icon_horse", &domain)
+    let fallback_provider = if provider == "google" {
+        "icon_horse"
     } else {
-        logo_provider_url("google", &domain)
+        "google"
     };
+    let fallback = logo_provider_url(fallback_provider, &domain)?;
     Ok(fetch_logo_from(&fallback).await)
 }
 
@@ -1749,19 +1907,174 @@ mod tests {
         assert!(entry.logo_mode.is_empty());
     }
 
+    fn logo_data_url(mime: &str, bytes: &[u8]) -> String {
+        format!("data:{mime};base64,{}", BASE64.encode(bytes))
+    }
+
     #[test]
     fn logo_data_urls_are_validated() {
-        assert!(validate_logo("data:image/png;base64,AAAA", "custom").is_ok());
+        let png = b"\x89PNG\r\n\x1a\nlogo";
+        let jpeg = b"\xff\xd8\xff\xe0logo";
+        let gif = b"GIF89alogo";
+        let webp = b"RIFF\x04\x00\x00\x00WEBP";
+        let ico = b"\x00\x00\x01\x00logo";
+
+        for (mime, bytes) in [
+            ("image/png", png.as_slice()),
+            ("image/jpeg", jpeg.as_slice()),
+            ("image/gif", gif.as_slice()),
+            ("image/webp", webp.as_slice()),
+            ("image/x-icon", ico.as_slice()),
+            ("image/vnd.microsoft.icon", ico.as_slice()),
+        ] {
+            assert!(
+                validate_logo(&logo_data_url(mime, bytes), "custom").is_ok(),
+                "{mime} should be accepted"
+            );
+        }
+
         assert!(validate_logo("", "").is_ok());
         assert!(validate_logo("", "auto").is_ok());
-        assert!(validate_logo("data:image/svg+xml;base64,AAAA", "auto").is_err());
-        assert!(validate_logo("data:image/png;base64,AAAA", "").is_err());
+        assert!(validate_logo("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "auto").is_err());
+        assert!(validate_logo(&logo_data_url("image/png", b"<svg></svg>"), "auto").is_err());
+        assert!(validate_logo(&logo_data_url("image/png", jpeg), "auto").is_err());
+        assert!(validate_logo(&logo_data_url("image/bmp", png), "auto").is_err());
+        assert!(validate_logo("data:image/png;base64,not base64!", "auto").is_err());
+        assert!(validate_logo("data:image/png;base64,", "auto").is_err());
+        assert!(validate_logo(&logo_data_url("image/png", b"GIF89a"), "auto").is_err());
+        assert!(validate_logo(&logo_data_url("image/png", png), "").is_err());
         assert!(validate_logo("https://example.com/logo.png", "auto").is_err());
         assert!(validate_logo(
             &format!("data:image/png;base64,{}", "A".repeat(200_001)),
             "auto"
         )
         .is_err());
+        assert!(validate_logo(
+            &format!(
+                "data:image/png;base64,{}",
+                BASE64.encode(vec![0_u8; MAX_LOGO_IMAGE_BYTES + 1])
+            ),
+            "auto"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn logo_image_mime_is_detected_from_bytes() {
+        assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(detect_image_mime(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(detect_image_mime(b"GIF87a"), Some("image/gif"));
+        assert_eq!(
+            detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_image_mime(b"\x00\x00\x01\x00"), Some("image/x-icon"));
+        assert_eq!(detect_image_mime(b"<svg></svg>"), None);
+        assert_eq!(detect_image_mime(b"unknown"), None);
+        assert_eq!(normalize_logo_mime("image/svg+xml"), None);
+    }
+
+    #[test]
+    fn logo_providers_are_restricted_to_known_sources() {
+        assert_eq!(
+            logo_provider_url("icon_horse", "example.com").unwrap(),
+            "https://icon.horse/icon/example.com"
+        );
+        assert_eq!(
+            logo_provider_url("google", "example.com").unwrap(),
+            "https://www.google.com/s2/favicons?domain=example.com&sz=128"
+        );
+        for unknown in ["", "Icon Horse", "duckduckgo", "icon.horse", "GOOGLE"] {
+            assert!(
+                logo_provider_url(unknown, "example.com").is_err(),
+                "{unknown} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn logo_redirects_are_limited_to_provider_hosts() {
+        for allowed in [
+            "https://icon.horse/icon/example.com",
+            "https://www.google.com/s2/favicons?domain=example.com",
+            "https://t3.gstatic.com/faviconV2?url=example.com",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert!(
+                logo_redirect_host_allowed(url.host_str().unwrap()),
+                "{allowed} should be allowed"
+            );
+        }
+        for denied in [
+            "https://evil.example/logo.png",
+            "https://gstatic.com.evil.example/logo.png",
+            "http://icon.horse/icon/example.com",
+            "https://169.254.169.254/logo.png",
+        ] {
+            let url = Url::parse(denied).unwrap();
+            assert!(
+                url.scheme() != "https"
+                    || !logo_redirect_host_allowed(url.host_str().unwrap_or("")),
+                "{denied} should be rejected"
+            );
+        }
+        assert!(logo_request_host_allowed("icon.horse"));
+        assert!(logo_request_host_allowed("WWW.GOOGLE.COM"));
+        assert!(!logo_request_host_allowed("t3.gstatic.com"));
+        assert!(!logo_request_host_allowed("evil.example"));
+    }
+
+    #[test]
+    fn logo_resolution_rejects_private_and_reserved_addresses() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                !is_public_ip(address.parse::<IpAddr>().unwrap()),
+                "{address} should not be considered public"
+            );
+        }
+        for address in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                is_public_ip(address.parse::<IpAddr>().unwrap()),
+                "{address} should be considered public"
+            );
+        }
+    }
+
+    #[test]
+    fn logo_resolution_rejects_mixed_private_answers() {
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        assert_eq!(public_socket_addresses([public]).unwrap(), vec![public]);
+        let private: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(public_socket_addresses([public, private]).is_err());
+        assert!(public_socket_addresses(Vec::<SocketAddr>::new()).is_err());
     }
 
     #[test]
@@ -1793,6 +2106,10 @@ mod tests {
         for invalid in [
             "localhost",
             "127.0.0.1",
+            "127.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "::1",
             "printer.local",
             "https://github.com",
             "github.com/path",
