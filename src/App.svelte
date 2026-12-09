@@ -655,12 +655,17 @@
   }
 
   function setView(nextView: View) {
+    if (nextView === view) return;
+    const previousDetailKey = detailKey();
     rememberDetailScroll();
     view = nextView;
     if (nextView !== 'settings') {
       try { localStorage.setItem(filterStorageKey, nextView); } catch { /* Filter preference is optional. */ }
     }
-    void restoreDetailScroll(nextView === 'settings' ? 'settings' : selectedId || 'welcome');
+    // The detail pane is keyed by detailKey(), so switching between All,
+    // Favorites, and Authenticator keeps the current item mounted. Only
+    // restore the scroll position when the detail pane actually changed.
+    if (detailKey() !== previousDetailKey) void restoreDetailScroll(detailKey());
   }
 
   function setSortOrder(nextSortOrder: SortOrder) {
@@ -1437,7 +1442,7 @@
     </section>
 
     <section class="detail-pane" aria-label="Item details">
-      {#key `${view}:${selectedId || 'none'}`}
+      {#key view === 'settings' ? 'settings' : selectedId || 'welcome'}
         {#if view === 'settings'}
           <div class="detail-view" in:fly={{ y: reducedMotion ? 0 : 10, duration: reducedMotion ? 0 : motion.base, easing: easeOut }} out:fade={{ duration: reducedMotion ? 0 : motion.fast }} bind:this={detailView}>
             <div class="settings-screen">
