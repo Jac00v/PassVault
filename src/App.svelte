@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { fade, fly } from 'svelte/transition';
-  import { flip } from 'svelte/animate';
   import { cubicOut } from 'svelte/easing';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -1424,7 +1423,7 @@
           {/each}
         {:else}
           {#each filteredEntries as entry (entry.id)}
-            <button class="entry-row" class:selected={selectedId === entry.id} onclick={() => selectEntry(entry)} animate:flip={{ duration: reducedMotion ? 0 : motion.base, easing: easeOut }}>
+            <button class="entry-row" class:selected={selectedId === entry.id} onclick={() => selectEntry(entry)}>
               {@render itemLogo(entry)}
               <span class="entry-copy"><strong>{entry.title}</strong><small>{entry.username || entry.email || entry.url || itemKindLabel(entry.kind, !!entry.totpSecret)}</small></span>
               {#if entry.favorite}<span class="favorite-star" aria-label="Favorite">★</span>{/if}
