@@ -219,6 +219,20 @@ impl Drop for ScanCleanup {
 /// Hide the vault window, freeze every monitor, show one overlay per monitor,
 /// and wait for a decoded setup code or a cancellation.
 fn run_scan(app: AppHandle) -> Result<Option<ScannedOtp>, String> {
+    // The overlay windows are positioned with absolute coordinates, which
+    // Wayland compositors do not honor, and screen capture is compositor
+    // dependent. Fail with an actionable message instead of a timeout.
+    #[cfg(target_os = "linux")]
+    if std::env::var("XDG_SESSION_TYPE")
+        .map(|session| session.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+    {
+        return Err(
+            "Screen QR scanning is not available on Wayland. Enter the key manually, or run Passvault under an X11 session."
+                .to_string(),
+        );
+    }
+
     let state = app.state::<QrScanState>();
     let (result_tx, result_rx) = mpsc::channel();
     let token = state.begin(result_tx)?;

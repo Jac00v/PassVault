@@ -26,7 +26,7 @@ qr.html -> src/qr-overlay.ts -> src/QrOverlay.svelte -> Tauri IPC -> src-tauri/s
 - `qr.html`: page shell for the screen-scan overlay windows.
 - `src/qr-overlay.ts`: mounts `QrOverlay.svelte` into `qr.html`.
 - `src/QrOverlay.svelte`: frozen-frame canvas, drag/keyboard region selection, automatic submit on a successful decode, and cancellation UI. It has scoped styles and does not import `styles.css`.
-- `src-tauri/tauri.conf.json`: development/build hooks, window configuration, CSP, and Windows NSIS/MSI targets.
+- `src-tauri/tauri.conf.json`: development/build hooks, window configuration, CSP, and platform bundle targets.
 - `src-tauri/capabilities/default.json`: core/window/opener permissions assigned to the `main` webview. Overlay windows have no capability entry; see `docs/SECURITY.md` for what that does and does not restrict.
 - `vite.config.ts`: Svelte plugin, dev-server port, and the multi-page build input (`index.html` and `qr.html`).
 
@@ -34,13 +34,13 @@ qr.html -> src/qr-overlay.ts -> src/QrOverlay.svelte -> Tauri IPC -> src-tauri/s
 
 `App.svelte` owns the application state. The vault gate mode is `loading`, `create`, `unlock`, or `ready`. On mount, `vault_status` selects create or unlock. Creating/unlocking calls the corresponding Rust command, then `get_entries` loads decrypted entries into frontend memory. Locking attempts clipboard cleanup, calls `lock_vault`, clears frontend entry/editor/import/TOTP state even if key removal reports an error, and returns to unlock mode.
 
-Entries are rendered in a three-pane workspace: navigation, filtered list, and details. `filteredEntries` filters by view and a case-insensitive search across title, username, email, URL, and source vault, then sorts favorites first and title alphabetically. It deliberately does not search passwords or notes. Appearance is stored in `localStorage` under `passvault-theme` as a JSON preference (`system`, a built-in preset, or a custom theme ID); custom palettes are stored under `passvault-custom-themes-v1` and contain only color values and names. An older plain-string theme value is migrated on read. System mode follows `prefers-color-scheme`, with the Tauri window theme as a fallback, and `src/main.ts` applies the stored theme before mounting the app. Logo lookup preferences are stored separately in `localStorage` under `passvault-logo-settings` (`enabled` and `provider`); they are off by default. The optional keep-unlocked setting is represented by a Windows DPAPI-protected derived key in app-local data, not by a stored master password. When enabled, startup attempts auto-unlock and the inactivity auto-lock is skipped; manual lock removes the protected key and turns the option off.
+Entries are rendered in a three-pane workspace: navigation, filtered list, and details. `filteredEntries` filters by view and a case-insensitive search across title, username, email, URL, and source vault, then sorts favorites first and title alphabetically. It deliberately does not search passwords or notes. Appearance is stored in `localStorage` under `passvault-theme` as a JSON preference (`system`, a built-in preset, or a custom theme ID); custom palettes are stored under `passvault-custom-themes-v1` and contain only color values and names. An older plain-string theme value is migrated on read. System mode follows `prefers-color-scheme`, with the Tauri window theme as a fallback, and `src/main.ts` applies the stored theme before mounting the app. Logo lookup preferences are stored separately in `localStorage` under `passvault-logo-settings` (`enabled` and `provider`); they are off by default. The optional keep-unlocked setting is represented by an OS-protected derived key (Windows DPAPI, or the Secret Service keyring on Linux), not by a stored master password. When enabled, startup attempts auto-unlock and the inactivity auto-lock is skipped; manual lock removes the protected key and turns the option off.
 
 Creating/editing and favoriting use `save_entry`; deleting uses `delete_entry`. These operations update the encrypted file on the Rust side, then the UI updates its in-memory list. Keep selection and TOTP refresh behavior coherent when changing these flows.
 
 The inactivity timer runs once per second while the vault is ready and locks after 15 minutes since the last `pointerdown` or `keydown`. This is UI-event-based, not a system-wide idle detector. TOTP refreshes when the current code-step counter changes, rather than requiring a tick to land on an exact boundary second. Copy operations use the browser clipboard and schedule a conditional clear attempt after 30 seconds.
 
-The window uses native Windows decorations and requests Windows 11 rounded corners through DWM, with an opaque native/WebView background color. A close-request listener awaits best-effort clipboard cleanup before the default close proceeds.
+The window uses native decorations (Windows 11 rounded corners are requested through DWM on Windows), with an opaque native/WebView background color. A close-request listener awaits best-effort clipboard cleanup before the default close proceeds.
 
 CSV import reads the selected file as text in the frontend, asks Rust for a preview, presents warnings/possible duplicates, then submits the selected import mode. Backups use native Rust file dialogs and copy/restore the encrypted vault file. Restore replaces the current local vault and is reachable from the sidebar and from the unlock screen using a password field.
 
@@ -53,7 +53,7 @@ The definitive command registration is the `tauri::generate_handler!` list in `s
 | `vault_status` | Report whether the local vault file exists | No |
 | `create_vault` | Create and unlock an empty vault | No |
 | `unlock_vault` | Decrypt an existing vault | No |
-| `try_auto_unlock_vault` | Unlock using the optional Windows-protected key | No |
+| `try_auto_unlock_vault` | Unlock using the optional OS-protected key | No |
 | `set_keep_unlocked` | Add or remove the optional protected key | Enabling requires unlocked state |
 | `lock_vault` | Drop unlocked state, then remove the protected key | No |
 | `get_entries` | Return a clone of all entries | Yes |

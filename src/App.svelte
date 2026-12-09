@@ -1059,7 +1059,7 @@
   }
 
   function autoLockLabel(): string {
-    if (keepUnlocked) return 'Unlocks with your Windows account';
+    if (keepUnlocked) return 'Unlocks with your system account';
     if (autoLockRemaining <= 0) return 'Locking now';
     if (autoLockRemaining <= autoLockWarningMs) return `Locks in ${Math.ceil(autoLockRemaining / 1000)}s`;
     return `Locks in ${Math.ceil(autoLockRemaining / 60000)} min`;
@@ -1356,7 +1356,7 @@
         <button class="primary-button full-width" type="submit">{mode === 'create' ? 'Create encrypted vault' : 'Unlock vault'} <span aria-hidden="true">↗</span></button>
         {#if mode === 'unlock'}<button type="button" class="secondary-button full-width" onclick={openRestore}><span>Restore from backup</span><span aria-hidden="true">↥</span></button>{/if}
       </form>
-      <div class="local-note"><span class="status-dot"></span>Stored only on this Windows device</div>
+      <div class="local-note"><span class="status-dot"></span>Stored only on this device</div>
     </div>
     <div class="gate-foot">Local vault · End-to-end encrypted at rest · No account required</div>
   </main>
@@ -1526,9 +1526,9 @@
             </div>
             <label class="keep-unlocked-choice">
               <input type="checkbox" bind:checked={keepUnlocked} onchange={(event) => void setKeepUnlocked(event.currentTarget.checked)} />
-              <span class="keep-unlocked-copy"><strong>Keep unlocked between launches</strong><small>Use your Windows account to protect the vault key and unlock automatically at startup.</small></span>
+              <span class="keep-unlocked-copy"><strong>Keep unlocked between launches</strong><small>Use your system account to protect the vault key and unlock automatically at startup.</small></span>
             </label>
-            <p class="unlock-note">While enabled, inactivity will not lock the vault. Anyone with access to your Windows account can open it. Use the Lock button to lock now and turn this setting off.</p>
+            <p class="unlock-note">While enabled, inactivity will not lock the vault. Anyone with access to your system account can open it. Use the Lock button to lock now and turn this setting off.</p>
           </section>
           <section class="settings-section" aria-labelledby="import-title">
             <div class="settings-section-heading">

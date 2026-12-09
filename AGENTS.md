@@ -4,7 +4,7 @@ This file is the working guide for AI coding agents in this repository. Read it 
 
 ## Project
 
-Passvault is a Windows-first Tauri 2 desktop password manager. The Svelte frontend communicates with a Rust backend through Tauri commands. The backend encrypts a single local vault file; there is no account, sync service, or application server in the current implementation. Do not describe the project as independently audited.
+Passvault is a cross-platform (Windows and Linux) Tauri 2 desktop password manager. The Svelte frontend communicates with a Rust backend through Tauri commands. The backend encrypts a single local vault file; there is no account, sync service, or application server in the current implementation. Do not describe the project as independently audited.
 
 ## Source Map
 
@@ -27,9 +27,9 @@ Keep changes localized to these existing files unless there is a clear need to i
 
 ## Development And Checks
 
-Run commands from the repository root using PowerShell:
+Run commands from the repository root:
 
-```powershell
+```bash
 npm install
 npm run tauri dev
 npm run build
@@ -37,7 +37,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri build
 ```
 
-`npm run build` runs `svelte-check` and then Vite. There is no npm test script. Rust unit tests live in `src-tauri/src/lib.rs`. A Windows packaged build requires the prerequisites documented in `README.md` (Rust MSVC toolchain, Visual Studio C++ build tools/Windows SDK, Node/npm, and WebView2).
+`npm run build` runs `svelte-check` and then Vite. There is no npm test script. Rust unit tests live in `src-tauri/src/lib.rs`. A packaged build requires the platform prerequisites documented in `README.md` (on Windows: Rust MSVC toolchain, Visual Studio C++ build tools/Windows SDK, Node/npm, and WebView2; on Linux: Rust, Node/npm, WebKitGTK 4.1, and the `xcap` build dependencies).
 
 Run the checks relevant to the change. For changes to both frontend and backend, run both `npm run build` and `cargo test --manifest-path src-tauri/Cargo.toml` when the environment supports them. Be explicit about checks that could not be run.
 

@@ -371,14 +371,23 @@ fn unprotect_remembered_key(protected: &[u8]) -> Result<Zeroizing<[u8; 32]>, Str
     Ok(key)
 }
 
+#[cfg(target_os = "linux")]
+const KEYRING_SERVICE: &str = "app.passvault.desktop";
+#[cfg(target_os = "linux")]
+const KEYRING_ACCOUNT: &str = "persistent-unlock-key";
+
+/// Linux equivalent of the DPAPI-protected key file: the derived vault key is
+/// stored in the user's Secret Service (KWallet, GNOME Keyring, ...) so it is
+/// protected by the login keyring rather than written to disk in the clear.
+#[cfg(target_os = "linux")]
+fn keyring_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .map_err(|_| "The system keyring is unavailable".to_string())
+}
+
+#[cfg(windows)]
 fn save_remembered_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
-    #[cfg(windows)]
     let protected = protect_remembered_key(key)?;
-    #[cfg(not(windows))]
-    let protected = {
-        let _ = (path, key);
-        return Err("Persistent unlock is available only on Windows".to_string());
-    };
 
     let temp_path = path.with_extension("key-tmp");
     let mut file = fs::File::create(&temp_path)
@@ -396,6 +405,19 @@ fn save_remembered_key(path: &Path, key: &[u8; 32]) -> Result<(), String> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn save_remembered_key(_path: &Path, key: &[u8; 32]) -> Result<(), String> {
+    keyring_entry()?
+        .set_password(&BASE64.encode(key))
+        .map_err(|_| "The system keyring could not store the unlock key".to_string())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn save_remembered_key(_path: &Path, _key: &[u8; 32]) -> Result<(), String> {
+    Err("Persistent unlock is not available on this platform".to_string())
+}
+
+#[cfg(windows)]
 fn remove_remembered_key(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -404,11 +426,60 @@ fn remove_remembered_key(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn remove_remembered_key(_path: &Path) -> Result<(), String> {
+    let Ok(entry) = keyring_entry() else {
+        return Ok(());
+    };
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("Could not remove the stored unlock key".to_string()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn remove_remembered_key(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(windows)]
-fn load_remembered_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+fn load_remembered_key(path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
     let protected =
         fs::read(path).map_err(|_| "Could not read the protected unlock key".to_string())?;
-    unprotect_remembered_key(&protected)
+    Ok(Some(unprotect_remembered_key(&protected)?))
+}
+
+#[cfg(target_os = "linux")]
+fn load_remembered_key(_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+    let Ok(entry) = keyring_entry() else {
+        return Ok(None);
+    };
+    match entry.get_password() {
+        Ok(encoded) => {
+            let decoded = Zeroizing::new(
+                BASE64
+                    .decode(encoded.trim())
+                    .map_err(|_| "The stored unlock key is invalid".to_string())?,
+            );
+            let key: [u8; 32] = decoded
+                .as_slice()
+                .try_into()
+                .map_err(|_| "The stored unlock key is invalid".to_string())?;
+            Ok(Some(Zeroizing::new(key)))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        // A locked or unavailable keyring is treated like "not stored"; the
+        // user can still unlock with the master password.
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn load_remembered_key(_path: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+    Ok(None)
 }
 
 fn persist_unlocked(state: &AppState, vault: &UnlockedVault) -> Result<(), String> {
@@ -454,42 +525,30 @@ fn unlock_vault(master_password: String, state: tauri::State<'_, AppState>) -> R
 
 #[tauri::command]
 fn try_auto_unlock_vault(state: tauri::State<'_, AppState>) -> Result<bool, String> {
-    if !state.remembered_key_path.exists() {
-        return Ok(false);
-    }
-
-    #[cfg(windows)]
-    {
-        let key = match load_remembered_key(&state.remembered_key_path) {
-            Ok(key) => key,
-            Err(_) => {
-                remove_remembered_key(&state.remembered_key_path)?;
-                return Ok(false);
-            }
-        };
-        let file = match VaultFile::read(&state.vault_path) {
-            Ok(file) => file,
-            Err(_) => {
-                remove_remembered_key(&state.remembered_key_path)?;
-                return Ok(false);
-            }
-        };
-        let unlocked = match file.decrypt_with_key(key) {
-            Ok(unlocked) => unlocked,
-            Err(_) => {
-                remove_remembered_key(&state.remembered_key_path)?;
-                return Ok(false);
-            }
-        };
-        *lock_state(&state)? = Some(unlocked);
-        Ok(true)
-    }
-
-    #[cfg(not(windows))]
-    {
-        remove_remembered_key(&state.remembered_key_path)?;
-        Ok(false)
-    }
+    let key = match load_remembered_key(&state.remembered_key_path) {
+        Ok(Some(key)) => key,
+        Ok(None) => return Ok(false),
+        Err(_) => {
+            let _ = remove_remembered_key(&state.remembered_key_path);
+            return Ok(false);
+        }
+    };
+    let file = match VaultFile::read(&state.vault_path) {
+        Ok(file) => file,
+        Err(_) => {
+            let _ = remove_remembered_key(&state.remembered_key_path);
+            return Ok(false);
+        }
+    };
+    let unlocked = match file.decrypt_with_key(key) {
+        Ok(unlocked) => unlocked,
+        Err(_) => {
+            let _ = remove_remembered_key(&state.remembered_key_path);
+            return Ok(false);
+        }
+    };
+    *lock_state(&state)? = Some(unlocked);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -498,19 +557,11 @@ fn set_keep_unlocked(enabled: bool, state: tauri::State<'_, AppState>) -> Result
         return remove_remembered_key(&state.remembered_key_path);
     }
 
-    #[cfg(windows)]
-    {
-        let guard = lock_state(&state)?;
-        let vault = guard
-            .as_ref()
-            .ok_or_else(|| "Unlock the vault before enabling persistent unlock".to_string())?;
-        save_remembered_key(&state.remembered_key_path, &vault.key)
-    }
-
-    #[cfg(not(windows))]
-    {
-        Err("Persistent unlock is available only on Windows".to_string())
-    }
+    let guard = lock_state(&state)?;
+    let vault = guard
+        .as_ref()
+        .ok_or_else(|| "Unlock the vault before enabling persistent unlock".to_string())?;
+    save_remembered_key(&state.remembered_key_path, &vault.key)
 }
 
 #[tauri::command]

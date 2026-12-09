@@ -7,7 +7,7 @@ This document describes the implementation observed in the repository. It is not
 - The local vault file is encrypted with XChaCha20-Poly1305. A 32-byte key is derived from the master password using Argon2id v1.3 with 65,536 KiB memory, 3 iterations, and parallelism 1. Salt and nonce values are generated with the operating system random source.
 - The vault payload is encrypted as a whole and stored under Tauri's app-local-data directory. Writes use a temporary file, call `sync_all`, and rename it to the vault path.
 - The backend stores an optional unlocked vault behind a `Mutex`; vault entry reads and mutations require unlocked state. Locking drops this backend state.
-- Optional persistent unlock stores only the derived vault key after protecting it with Windows DPAPI for the current Windows user. On startup, Passvault tries that key against the encrypted vault; disabling the option or manually locking removes the protected key.
+- Optional persistent unlock stores only the derived vault key after protecting it with Windows DPAPI for the current Windows user, or in the user's Secret Service (KWallet, GNOME Keyring) on Linux. On startup, Passvault tries that key against the encrypted vault; disabling the option or manually locking removes the protected key.
 - Selected Rust key, password, plaintext, and entry buffers use `Zeroizing` or `zeroize` cleanup.
 - A TOTP screen scan captures monitor pixels into process memory only, never writes a screenshot to disk, and adds no network request. See [Screen QR Scanning](#screen-qr-scanning) for the exact lifetime and limits.
 - CSP `connect-src` is limited to Tauri IPC endpoints. The current source has no application network client or sync implementation. The app may open a saved HTTP(S) URL in the system browser through the opener plugin; the capability scope allows only `http` and `https` URLs.
@@ -19,7 +19,7 @@ This document describes the implementation observed in the repository. It is not
 - While unlocked, decrypted entries are held in Rust and cloned/serialized over IPC into JavaScript state. JavaScript strings, webview state, and all cloned/transient copies cannot be reliably zeroized by this application.
 - Clipboard cleanup after 30 seconds is best effort. It clears only when the clipboard still contains the value Passvault copied, and clipboard access can fail. The close handler waits for cleanup before the window closes, but a denied clipboard permission can still leave the value in place.
 - Auto-lock is triggered by 15 minutes without `pointerdown` or `keydown` in this webview. It is not an operating-system idle monitor.
-- When persistent unlock is enabled, the 15-minute inactivity auto-lock is disabled so the vault stays unlocked until the user manually locks it or turns the option off. Anyone with access to the same Windows user account can launch Passvault and access the vault while the protected key is present. DPAPI protection is not a substitute for requiring the master password at every launch.
+- When persistent unlock is enabled, the 15-minute inactivity auto-lock is disabled so the vault stays unlocked until the user manually locks it or turns the option off. Anyone with access to the same system user account can launch Passvault and access the vault while the protected key is present. DPAPI or keyring protection is not a substitute for requiring the master password at every launch.
 - Losing the master password means losing access; there is no password reset or recovery mechanism. Restore replaces the current local vault. Backups should be protected separately.
 - Import duplicate checks are heuristic and preview metadata is supplied back by the frontend at commit time. The backend validates incoming entry IDs, titles, and kinds but does not recompute duplicate matching, so do not represent duplicate matching as exact.
 - `save_entry` and `import_entries` perform limited validation (notably titles, missing IDs/kinds, ID collisions, and logo data-URL format/size/mode). Do not assume every field is deeply validated by Rust.
@@ -53,12 +53,12 @@ This document describes the implementation observed in the repository. It is not
 
 ### Display and capture limits
 
-- Capture uses `xcap`'s Windows capture path. Windows protected by hardware DRM or protected composition can capture as black or blank, and some GPU-composited surfaces may not be captured reliably. A QR code displayed in such a window will not decode, and the scan reports a generic "no QR code found" error. There is no fallback capture backend.
+- Capture uses `xcap`'s platform capture path. On Windows, protected windows can capture as black or blank, and some GPU-composited surfaces may not be captured reliably. On Linux the feature is limited to X11 sessions; Wayland is rejected up front because absolute overlay placement and screen capture are compositor-dependent. A QR code displayed in an uncapturable window will not decode, and the scan reports a generic "no QR code found" error. There is no fallback capture backend.
 - The frozen frame shows whatever was on that monitor at capture time, not only the QR code. It is dimmed by the overlay, but the full frame is visible in the overlay window and was sent to that webview. Select a region containing only the QR code, and use a test or throwaway QR code when demonstrating or recording the feature.
 - The vault window is hidden before capture, but other windows and notifications remain in the frame.
 - If any monitor fails to capture, the whole session aborts and the vault window is restored; there is no partial single-monitor mode.
 - Sessions end on submit, cancel, a closed or destroyed overlay, a 10-second ready watchdog, 90 seconds without overlay input, or a 3-minute hard cap. The vault window is restored and refocused by a `Drop` guard on every exit path.
-- Rust unit tests cover decode passes, payload validation, label sanitization, and the storage rule. The window lifecycle and multi-monitor capture behavior are not covered by automated tests and require manual verification on Windows with the target display configuration.
+- Rust unit tests cover decode passes, payload validation, label sanitization, and the storage rule. The window lifecycle and multi-monitor capture behavior are not covered by automated tests and require manual verification on Windows or an X11 session with the target display configuration.
 
 ## Website Logo Fetching
 
