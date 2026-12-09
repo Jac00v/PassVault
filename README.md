@@ -20,9 +20,11 @@ Passvault is a Windows-first, local-only password manager built with Tauri 2, Ru
 - Create and unlock a vault protected by a master password.
 - Store logins, secure notes, TOTP authenticator keys, and credit cards with dedicated number, expiration, cardholder, security code, and PIN fields.
 - Use a Proton-inspired glass workspace in a rounded, frameless Windows window, with optional SVG refraction accents and a CSS blur fallback.
-- Switch between persistent light and dark themes in Settings.
+- Follow the Windows or Linux appearance automatically, or choose from built-in light, dark, OLED, and color presets. Create, edit, duplicate, and delete custom themes in Settings; theme choices stay on this device. All themes share one token-driven style system.
+- Show website logos next to items. Fetch them on demand in the editor, enable automatic fetching after saving an item, or fetch missing logos in Settings. Logo lookup is off by default and uses Icon Horse with a Google favicons fallback; only the website domain is sent. You can also upload a custom image. Logos are stored in the encrypted vault.
 - Import Proton Pass CSV exports with a preview, unsupported-column warnings, and possible-duplicate detection. Login email, username, TOTP, notes, item type, source vault, and original timestamps are retained; card note payloads are mapped into card fields, while alias, identity, and custom-item note payloads are preserved.
 - Generate passwords with guaranteed selected character classes and no adjacent repeated characters, search and favorite items, and copy secrets with a 30-second clipboard clear attempt.
+- Review destructive actions and operational errors in centered, keyboard-accessible dialogs with a blurred backdrop instead of native browser prompts.
 - Scan a TOTP setup QR code from the screen: the vault window hides, each monitor shows a frozen frame, and you draw a box around the code to fill the 2FA key field. Default setups are stored as a bare Base32 secret; custom algorithm, digit, or period settings are stored as an `otpauth://` URI.
 - Automatically lock after 15 minutes of inactivity.
 - Export and restore an encrypted `.passvault` backup.

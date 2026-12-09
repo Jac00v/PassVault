@@ -12,6 +12,7 @@ This document describes the implementation observed in the repository. It is not
 - A TOTP screen scan captures monitor pixels into process memory only, never writes a screenshot to disk, and adds no network request. See [Screen QR Scanning](#screen-qr-scanning) for the exact lifetime and limits.
 - CSP `connect-src` is limited to Tauri IPC endpoints. The current source has no application network client or sync implementation. The app may open a saved HTTP(S) URL in the system browser through the opener plugin; the capability scope allows only `http` and `https` URLs.
 - The UI previews a CSV before importing it, and backup export copies the encrypted file rather than exporting plaintext entries.
+- Appearance settings are local UI preferences only. Theme names and color values are kept in `localStorage`; they are not encrypted, contain no vault data, and add no network or telemetry access. System appearance is read through the webview `prefers-color-scheme` media query with the Tauri window theme as a fallback.
 
 ## Important Limits
 
@@ -21,7 +22,7 @@ This document describes the implementation observed in the repository. It is not
 - When persistent unlock is enabled, the 15-minute inactivity auto-lock is disabled so the vault stays unlocked until the user manually locks it or turns the option off. Anyone with access to the same Windows user account can launch Passvault and access the vault while the protected key is present. DPAPI protection is not a substitute for requiring the master password at every launch.
 - Losing the master password means losing access; there is no password reset or recovery mechanism. Restore replaces the current local vault. Backups should be protected separately.
 - Import duplicate checks are heuristic and preview metadata is supplied back by the frontend at commit time. The backend validates incoming entry IDs, titles, and kinds but does not recompute duplicate matching, so do not represent duplicate matching as exact.
-- `save_entry` and `import_entries` perform limited validation (notably titles, missing IDs/kinds, and ID collisions). Do not assume every field is deeply validated by Rust.
+- `save_entry` and `import_entries` perform limited validation (notably titles, missing IDs/kinds, ID collisions, and logo data-URL format/size/mode). Do not assume every field is deeply validated by Rust.
 - The implementation's zeroization does not erase every plaintext copy. For example, strings can be cloned for IPC, and ordinary frontend strings are garbage collected.
 - Screen-scan overlay windows have no capability entry, which denies core and plugin commands but does not restrict app-defined Tauri commands; treat that as a narrow boundary and read [Screen QR Scanning](#screen-qr-scanning) before relying on it.
 - The configured CSP and source architecture support local-first operation, but do not by themselves prove absence of all runtime traffic from every dependency or environment.
@@ -58,6 +59,15 @@ This document describes the implementation observed in the repository. It is not
 - If any monitor fails to capture, the whole session aborts and the vault window is restored; there is no partial single-monitor mode.
 - Sessions end on submit, cancel, a closed or destroyed overlay, a 10-second ready watchdog, 90 seconds without overlay input, or a 3-minute hard cap. The vault window is restored and refocused by a `Drop` guard on every exit path.
 - Rust unit tests cover decode passes, payload validation, label sanitization, and the storage rule. The window lifecycle and multi-monitor capture behavior are not covered by automated tests and require manual verification on Windows with the target display configuration.
+
+## Website Logo Fetching
+
+- Logo lookup is off by default. It happens only when the user enables automatic lookup in Settings or clicks Fetch logo / Fetch missing logos.
+- Only the website domain is sent to a fixed provider (Icon Horse, with Google favicons as a fallback). No vault contents, entry titles, usernames, passwords, or TOTP secrets are sent.
+- `fetch_site_logo` is only callable from the main vault window and rejects localhost, `.local`/`.internal`, IP literals, ports, paths, and malformed hosts. Requests use a 5-second timeout and a 256 KB response cap. Only raster image types are accepted; SVG responses are rejected.
+- Fetched and uploaded logos are stored as data URLs in the encrypted vault and are included in encrypted backups. The UI does not load remote image URLs, so the existing `img-src 'self' data:` CSP remains sufficient.
+- Logo fields are validated in `save_entry` and `import_entries`: data-URL MIME allowlist (PNG/JPEG/WebP/GIF/ICO), maximum length, and `custom`/`auto` mode.
+- This is an optional network path; all other vault operations remain local.
 
 ## Required Care For Changes
 
